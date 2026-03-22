@@ -1,0 +1,26 @@
+[package]
+name = "global-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+async-trait.workspace = true
+dashmap.workspace = true
+etcd-client.workspace = true
+gittins-engine = { path = "../gittins-engine" }
+proto-definitions = { path = "../proto-definitions" }
+serde.workspace = true
+serde_json.workspace = true
+shared-utils = { path = "../shared-utils" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+node-agent = { path = "../node-agent" }
+tower.workspace = true

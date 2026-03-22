@@ -1,0 +1,22 @@
+[package]
+name = "api-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+gittins-engine = { path = "../gittins-engine" }
+proto-definitions = { path = "../proto-definitions" }
+serde.workspace = true
+serde_json.workspace = true
+shared-utils = { path = "../shared-utils" }
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+global-scheduler = { path = "../global-scheduler" }
+node-agent = { path = "../node-agent" }

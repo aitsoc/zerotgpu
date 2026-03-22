@@ -1,0 +1,150 @@
+syntax = "proto3";
+
+package zerotgpu.scheduler;
+
+message SubmitTaskRequest {
+  string user_id = 1;
+  string space_id = 2;
+  string tier = 3;
+  string gpu_size = 4;
+  double duration_hint_secs = 5;
+}
+
+message ScheduleCommand {
+  string job_id = 1;
+  string node_id = 2;
+  string slice_id = 3;
+  uint64 timeout_secs = 4;
+}
+
+message NodeHeartbeat {
+  string node_id = 1;
+  uint32 large_free = 2;
+  uint32 xlarge_free = 3;
+  double utilization = 4;
+  string execution_endpoint = 5;
+  uint32 worker_pool_health = 6;
+  uint32 running_jobs = 7;
+}
+
+message SubmitTaskResponse {
+  string job_id = 1;
+  string node_id = 2;
+  string slice_id = 3;
+  uint64 timeout_secs = 4;
+}
+
+message ExecuteTaskRequest {
+  string job_id = 1;
+  string node_id = 2;
+  string slice_id = 3;
+  uint64 timeout_secs = 4;
+}
+
+message ExecuteTaskResponse {
+  bool accepted = 1;
+  string worker_id = 2;
+  string slice_id = 3;
+}
+
+message CompleteTaskRequest {
+  string job_id = 1;
+  double actual_secs = 2;
+}
+
+message UpdateTaskStatusRequest {
+  string job_id = 1;
+  string status = 2;
+  string node_id = 3;
+  string slice_id = 4;
+}
+
+message GetTaskStatusRequest {
+  string job_id = 1;
+}
+
+message TaskEvent {
+  string job_id = 1;
+  uint64 seq = 2;
+  string kind = 3;
+  string message = 4;
+  double emitted_at_secs = 5;
+}
+
+message ReportTaskEventRequest {
+  string job_id = 1;
+  string kind = 2;
+  string message = 3;
+  double emitted_at_secs = 4;
+}
+
+message TaskEventsResponse {
+  repeated TaskEvent events = 1;
+}
+
+message TaskStatusResponse {
+  string job_id = 1;
+  string status = 2;
+  string node_id = 3;
+  string slice_id = 4;
+  double actual_secs = 5;
+  string dispatch_mode = 6;
+}
+
+message GetClusterStatusRequest {}
+
+message NodeSummary {
+  string node_id = 1;
+  double utilization = 2;
+  uint32 large_free = 3;
+  uint32 xlarge_free = 4;
+  string execution_endpoint = 5;
+  double last_heartbeat_secs = 6;
+  string health = 7;
+  uint32 worker_pool_health = 8;
+  uint32 running_jobs = 9;
+}
+
+message ClusterStatusResponse {
+  uint64 queue_depth = 1;
+  double cluster_load = 2;
+  uint64 free_queue_depth = 3;
+  uint64 pro_queue_depth = 4;
+  uint64 enterprise_queue_depth = 5;
+  uint64 large_queue_depth = 6;
+  uint64 xlarge_queue_depth = 7;
+  uint64 active_nodes = 8;
+  uint64 free_large_capacity = 9;
+  uint64 free_xlarge_capacity = 10;
+  uint64 total_free_capacity = 11;
+  repeated NodeSummary nodes = 12;
+  uint64 normal_dispatches = 13;
+  uint64 degraded_dispatches = 14;
+  uint64 fallback_dispatches = 15;
+  string backpressure_level = 16;
+  string admission_reason = 17;
+  string free_admission = 18;
+  string pro_admission = 19;
+  string enterprise_admission = 20;
+}
+
+message Ack {
+  bool ok = 1;
+  string message = 2;
+}
+
+service SchedulerControl {
+  rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
+  rpc ReportHeartbeat(NodeHeartbeat) returns (Ack);
+  rpc CompleteTask(CompleteTaskRequest) returns (Ack);
+  rpc UpdateTaskStatus(UpdateTaskStatusRequest) returns (Ack);
+  rpc ReportTaskEvent(ReportTaskEventRequest) returns (Ack);
+  rpc GetTaskStatus(GetTaskStatusRequest) returns (TaskStatusResponse);
+  rpc GetTaskEvents(GetTaskStatusRequest) returns (TaskEventsResponse);
+  rpc StreamTaskEvents(GetTaskStatusRequest) returns (stream TaskEvent);
+  rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatusResponse);
+}
+
+service NodeExecution {
+  rpc ExecuteTask(ExecuteTaskRequest) returns (ExecuteTaskResponse);
+}

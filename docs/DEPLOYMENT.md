@@ -1,0 +1,162 @@
+# ZeroTGPU Deployment Guide
+
+This document describes practical deployment patterns for running ZeroTGPU in local development or a small distributed environment.
+
+## Deployment Modes
+
+### Mode 1: Local In-Memory Development
+
+Use this mode when you want a fast, single-machine setup.
+
+Characteristics:
+
+- no external etcd required
+- scheduler state is in-memory
+- one scheduler instance
+- one or more node agents
+- HTTP gateway for ingress
+
+### Mode 2: Distributed Scheduler With Etcd
+
+Use this mode when you want shared state, node TTL, and scheduler leader election.
+
+Characteristics:
+
+- scheduler state stored in etcd
+- multiple scheduler instances are possible
+- only the elected scheduler leader dispatches work
+- node heartbeats persist in shared state
+
+## Default Ports
+
+- `api-gateway`: `127.0.0.1:8080`
+- `global-scheduler` gRPC: `127.0.0.1:50051`
+- `global-scheduler` metrics: `127.0.0.1:9090`
+- `node-agent` gRPC: `127.0.0.1:50052`
+- `node-agent` metrics: `127.0.0.1:9091`
+- `etcd`: `127.0.0.1:2379`
+
+## Startup Order
+
+### In-Memory Mode
+
+1. start `global-scheduler`
+2. start one or more `node-agent` processes
+3. start `api-gateway`
+4. verify `/admission` and `/metrics`
+5. send traffic through `/predict`
+
+### Etcd Mode
+
+1. start `etcd`
+2. start one or more `global-scheduler` instances
+3. start one or more `node-agent` instances
+4. start `api-gateway`
+5. verify that at least one scheduler is leader and node heartbeats appear
+
+## Suggested Local Commands
+
+### Scheduler
+
+```bash
+cargo run -p global-scheduler
+```
+
+### Node Agent
+
+```bash
+cargo run -p node-agent
+```
+
+### Gateway
+
+```bash
+cargo run -p api-gateway
+```
+
+## Multi-Node Checklist
+
+Each node agent should have unique values for:
+
+- `node_id`
+- `execution_bind_addr`
+- `execution_endpoint`
+- `metrics_bind_addr`
+- `uds_root`
+
+Each scheduler instance in etcd mode should have a unique:
+
+- `scheduler_id`
+
+Shared scheduler values in etcd mode should include:
+
+- `state_backend = Etcd`
+- `etcd_endpoints`
+- `etcd_prefix`
+- `node_lease_ttl_secs`
+- `election_lease_ttl_secs`
+
+## Health And Readiness Checks
+
+### Gateway
+
+- `GET /status`
+- `GET /admission`
+- `GET /metrics`
+
+### Scheduler
+
+- gRPC `GetClusterStatus`
+- HTTP `/metrics`
+
+### Node Agent
+
+- HTTP `/metrics`
+- heartbeat visible in scheduler cluster status
+
+## Failure Domains
+
+### Scheduler Leader Failure
+
+If the active scheduler leader exits:
+
+1. its etcd lease expires or lock ownership is lost
+2. another scheduler instance can acquire leadership
+3. the new leader resumes the dispatch loop
+4. node heartbeats remain in etcd-backed state
+
+### Node Failure
+
+If a node agent stops heartbeating:
+
+1. node state becomes stale
+2. scheduler selection logic avoids stale nodes
+3. etcd-backed node key expires after TTL
+
+### Worker Failure
+
+If a worker subprocess exits:
+
+1. the worker supervisor marks it unhealthy
+2. the worker is restarted automatically
+3. node metrics expose restart counters and per-worker health
+4. effective capacity is reduced until the worker is healthy again
+
+## Operational Notes
+
+- The current repository defaults to `InMemory` scheduler state; etcd mode must be enabled by configuration.
+- Worker subprocess output is currently suppressed by design; use task events and metrics for visibility.
+- AoT cache artifacts and checkpoints are written to local filesystem paths under the configured `uds_root` and `/tmp/zerotgpu/checkpoints`.
+- This repository currently lacks full environment-variable loading and production packaging; deployment is easiest through direct Rust binaries.
+
+## Example Validation Flow
+
+After all services are up:
+
+1. `curl http://127.0.0.1:8080/status`
+2. `curl http://127.0.0.1:8080/admission`
+3. `curl http://127.0.0.1:9090/metrics`
+4. `curl http://127.0.0.1:9091/metrics`
+5. submit a task through `/predict`
+6. stream `/tasks/:job_id/events/stream`
+7. confirm node and dispatch metrics change as expected

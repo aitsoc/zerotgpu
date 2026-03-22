@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package zerotgpu.gittins;
+
+message CheckpointHandle {
+  string job_id = 1;
+  string node_id = 2;
+  string checkpoint_path = 3;
+}
+
+message PriorSnapshot {
+  string space_id = 1;
+  string mode = 2;
+  repeated double boundaries = 3;
+}
+
+service GittinsInspector {
+  rpc GetPrior(PriorSnapshot) returns (PriorSnapshot);
+}
