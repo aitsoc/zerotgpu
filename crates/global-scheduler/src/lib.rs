@@ -163,7 +163,7 @@ impl<C: Clock> GlobalScheduler<C> {
         hint_secs: f64,
     ) -> Result<tokio::sync::oneshot::Receiver<ScheduleCommand>, QuotaError> {
         let now = self.now();
-        let cost = (hint_secs * size.quota_multiplier() as f64).ceil() as u64;
+        let cost = hint_secs * size.quota_multiplier() as f64;
         let quota = {
             let mut quotas = self.quotas.write().await;
             quotas
@@ -254,10 +254,10 @@ impl<C: Clock> GlobalScheduler<C> {
     pub async fn complete(&self, job: &JobMeta, actual_secs: f64) {
         let now = self.now();
         self.engine.complete_job(job, actual_secs, now).await;
-        let estimated = (job.duration_hint * job.size.quota_multiplier() as f64).ceil() as u64;
-        let actual = (actual_secs * job.size.quota_multiplier() as f64).ceil() as u64;
+        let estimated = job.duration_hint * job.size.quota_multiplier() as f64;
+        let actual_cost = actual_secs * job.size.quota_multiplier() as f64;
         if let Some(quota) = self.quotas.write().await.get_mut(&job.user_id) {
-            quota.refund(actual, estimated);
+            quota.refund(actual_cost, estimated);
         }
         let done_vft = self
             .active_vfts
@@ -402,6 +402,11 @@ impl<C: Clock> GlobalScheduler<C> {
         self.state.node_summaries().await.unwrap_or_default()
     }
 
+    /// Render the Prometheus registry (Gittins engine metrics).
+    pub fn metrics_render(&self) -> String {
+        self.metrics.render()
+    }
+
     pub async fn queue_stats(&self) -> QueueStats {
         let mut stats = QueueStats::default();
         {
@@ -531,6 +536,8 @@ impl<C: Clock> GlobalScheduler<C> {
 
     async fn dispatch(&self, job: JobMeta, allow_degraded: bool) {
         let started = std::time::Instant::now();
+        // publish per-space engine metrics before dispatch
+        self.publish_engine_metrics(&job.space_id).await;
         let node = self
             .state
             .best_node_for(&job.size, allow_degraded)
@@ -604,6 +611,83 @@ impl<C: Clock> GlobalScheduler<C> {
         self.metrics
             .dispatch_latency
             .observe(started.elapsed().as_secs_f64());
+        // update cluster-level metrics after each dispatch
+        let load = self.cluster_load().await;
+        self.metrics.cluster_load.set(load);
+        let (level, _) = self.admission_state().await;
+        self.metrics
+            .set_backpressure(shared_utils::admission::backpressure_level_label(level));
+    }
+
+    /// Publish per-space Gittins engine metrics (overrun rate, prior mode, confidence).
+    async fn publish_engine_metrics(&self, space_id: &str) {
+        // overrun rate: average across all users for this space
+        let overrun = {
+            let overruns = self.engine.overruns.read().await;
+            let rates: Vec<f64> = overruns
+                .iter()
+                .filter(|((_, sid), _)| sid == space_id)
+                .map(|(_, tracker)| tracker.ewma_rate)
+                .collect();
+            if rates.is_empty() {
+                0.0
+            } else {
+                rates.iter().sum::<f64>() / rates.len() as f64
+            }
+        };
+        self.metrics
+            .overrun_rate
+            .with_label_values(&[space_id])
+            .set(overrun);
+
+        // prior mode
+        let mode = self.engine.prior_mode(space_id).await;
+        let mode_str = match mode {
+            gittins_engine::prior::PriorMode::ColdStart => "cold_start",
+            gittins_engine::prior::PriorMode::LogNormal => "log_normal",
+            gittins_engine::prior::PriorMode::Weibull => "weibull",
+            gittins_engine::prior::PriorMode::Pareto => "pareto",
+            gittins_engine::prior::PriorMode::MixtureGaussian => "mixture_gaussian",
+            gittins_engine::prior::PriorMode::LastFallback => "last_fallback",   
+        };
+        self.metrics.set_prior_mode(space_id, mode_str);
+
+        // LAS degraded flag
+        let degraded = matches!(mode, gittins_engine::prior::PriorMode::LastFallback);
+        self.metrics
+            .las_degraded
+            .with_label_values(&[space_id])
+            .set(i64::from(degraded));
+
+        // Gittins confidence
+        let confidence = self
+            .engine
+            .priors
+            .read()
+            .await
+            .get(space_id)
+            .map(|b| b.confidence())
+            .unwrap_or(0.0);
+        self.metrics
+            .gittins_confidence
+            .with_label_values(&[space_id])
+            .set(confidence);
+
+        // VFT slack ratio: fraction of active jobs within VFT window
+        let vft_registry = self.engine.vft.lock().await;
+        let total = self.active_vfts.len();
+        if total > 0 {
+            let within_slack = self
+                .active_vfts
+                .iter()
+                .filter(|e| {
+                    vft_registry.allow_candidate(*e.value(), self.config.p95_hint_secs)
+                })
+                .count();
+            self.metrics
+                .vft_slack_ratio
+                .set(within_slack as f64 / total as f64);
+        }
     }
 
     async fn queue_depth(&self) -> usize {

@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zerotgpu-gateway
+  namespace: zerotgpu
+  labels:
+    app: zerotgpu
+    component: gateway
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: zerotgpu
+      component: gateway
+  template:
+    metadata:
+      labels:
+        app: zerotgpu
+        component: gateway
+    spec:
+      containers:
+      - name: gateway
+        image: zerotgpu/api-gateway:latest
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        env:
+        - name: ZEROTGPU_SCHEDULER_ENDPOINT
+          value: "http://zerotgpu-scheduler:50051"
+        - name: RUST_LOG
+          value: "info"
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "512Mi"
+          limits:
+            cpu: "2000m"
+            memory: "2Gi"
+        livenessProbe:
+          httpGet:
+            path: /status
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /status
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zerotgpu-gateway
+  namespace: zerotgpu
+  labels:
+    app: zerotgpu
+    component: gateway
+spec:
+  type: LoadBalancer
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8080
+    protocol: TCP
+  selector:
+    app: zerotgpu
+    component: gateway

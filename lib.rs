@@ -2,30 +2,30 @@
 // ADAPT — Adaptive Dual-Axis Priority Tensor Scheduler
 // Final Production Release
 //
-// 原创算法：专为 ZeroGPU task-level 调度场景设计
-// 综合并超越了 v1-v4 所有历代方案的缺陷
+// Original algorithm: Designed specifically for ZeroGPU task-level scheduling
+// Comprehensively integrates and surpasses all defects of v1-v4 previous versions
 //
-// ─── 四个原创创新 ────────────────────────────────────────────────────────────
-//   [1] 动态 α         — 负载感知双目标权重，解决固定参数次优问题
-//   [2] Per-space 桶   — 每个 space 独立自适应桶，无需假设分布族
-//   [3] Tensor Score   — 乘法优先级 E×F×U，任一维度低则整体被门控
-//   [4] 连续插值 Gittins — confidence 连续插值，消除 v4 的 CUSUM 跳变
+// ─── Four Original Innovations ────────────────────────────────────────────────────
+//   [1] Dynamic α         — Load-aware dual-objective weight, solves suboptimal fixed parameters
+//   [2] Per-space buckets — Independent adaptive buckets per space, no distribution family assumptions
+//   [3] Tensor Score      — Multiplicative priority E×F×U, overall gated if any dimension is low
+//   [4] Continuous interpolation Gittins — Confidence continuous interpolation, eliminates v4 CUSUM jumps
 //
-// ─── 修复的全部缺陷（14 个）────────────────────────────────────────────────
-//   BUG-01  VecDeque 替换 Vec，O(1) 滑动窗口
-//   BUG-02  CDF 使用实际 freq 计数，非均匀假设
-//   BUG-03  expected_remaining 梯形数值积分
-//   BUG-04  JobMeta 整个生命周期只创建一次
-//   BUG-05  pending_tx DashMap 存储 oneshot::Sender，dispatch 时真正传递 SlotHandle
-//   BUG-06  ScoreInputs 结构体串行获取锁，防止嵌套锁死锁
-//   BUG-07  urgency 三段分段线性统一斜率 1.0，严格连续且值域 [0.05, 1.0]
-//   BUG-08  VftRegistry 空活跃列表时正确推进 global_vt 到 max_done
-//   BUG-09  CUSUM 偏差基于更新前 ewma，防止 2× 灵敏度偏差
-//   BUG-10  MockClock trait 支持测试时钟注入
-//   BUG-11  Gittins 超界任务返回 LAS score（原固定常数 1.0，失去区分度）
-//   BUG-12  TotalOrdScore 包装 f64，NaN 映射为最小值，保证堆全序
-//   BUG-13  JobMeta::new 防御性校验 hint，防止 NaN deadline 污染堆序
-//   BUG-14  EDF 批量 dispatch，一次循环消费所有可立即调度任务
+// ─── All Fixed Defects (14 total) ─────────────────────────────────────────────────
+//   BUG-01  VecDeque replaces Vec, O(1) sliding window
+//   BUG-02  CDF uses actual freq counts, not uniform distribution assumptions
+//   BUG-03  expected_remaining trapezoidal numerical integration
+//   BUG-04  JobMeta created only once per entire lifecycle
+//   BUG-05  pending_tx DashMap stores oneshot::Sender, truly passes SlotHandle during dispatch
+//   BUG-06  ScoreInputs serial lock acquisition, prevents nested deadlock
+//   BUG-07  urgency three-segment piecewise linear unified slope 1.0, strictly continuous and range [0.05, 1.0]
+//   BUG-08  VftRegistry advances global_vt to max_done when active list empty
+//   BUG-09  CUSUM deviation based on pre-update ewma, prevents 2× sensitivity deviation
+//   BUG-10  MockClock trait supports test clock injection
+//   BUG-11  Gittins out-of-bounds tasks return LAS score (original fixed constant 1.0 loses discrimination)
+//   BUG-12  TotalOrdScore wraps f64, NaN maps to minimum value, ensures heap totality
+//   BUG-13  JobMeta::new defensive validation of hint, prevents NaN deadline pollution of heap ordering
+//   BUG-14  EDF batch dispatch, single loop consumes all immediately schedulable tasks
 // ═══════════════════════════════════════════════════════════════════════════
 
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -39,13 +39,13 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-// ─── §1  核心类型 ─────────────────────────────────────────────────────────
+// ─── §1  Core Types ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GpuSize { Large, XLarge }
 
 impl GpuSize {
-    /// 2D 服务量权重（对标 Tiresias 2DAS）
+    /// 2D service weight (benchmarking Tiresias 2DAS)
     pub fn gpu_weight(&self) -> f64 {
         match self { GpuSize::Large => 1.0, GpuSize::XLarge => 2.0 }
     }
@@ -61,7 +61,7 @@ impl UserTier {
     pub fn base_weight(&self) -> f64 {
         match self { UserTier::Free => 1.0, UserTier::Pro => 1.5, UserTier::Enterprise => 3.0 }
     }
-    /// SLO 宽容系数：Enterprise 最严格，Free 最宽松
+    /// SLO tolerance factor: Enterprise most strict, Free most lenient
     pub fn slo_multiplier(&self) -> f64 {
         match self { UserTier::Enterprise => 1.2, UserTier::Pro => 1.5, UserTier::Free => 2.5 }
     }
@@ -73,7 +73,7 @@ impl UserTier {
     }
 }
 
-// ─── §2  Clock 抽象（BUG-10 fix：支持测试注入） ──────────────────────────
+// ─── §2  Clock Abstraction (BUG-10 fix: supports test injection) ──────────────────────────
 
 pub trait Clock: Send + Sync + 'static {
     fn now_secs(&self) -> f64;
@@ -105,7 +105,7 @@ impl Clock for MockClock {
     }
 }
 
-// ─── §3  JobMeta（BUG-13 fix：hint 防御性校验） ──────────────────────────
+// ─── §3  JobMeta (BUG-13 fix: hint defensive validation) ──────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct JobMeta {
@@ -120,7 +120,7 @@ pub struct JobMeta {
 }
 
 impl JobMeta {
-    /// BUG-13: hint 必须 > 0 且有限，防止 NaN/inf deadline 污染堆序
+    /// BUG-13: hint must be > 0 and finite, prevents NaN/inf deadline polluting heap ordering
     pub fn new(
         user_id: &str, space_id: &str,
         tier: UserTier, size: GpuSize,
@@ -142,12 +142,12 @@ impl JobMeta {
         }
     }
 
-    /// 2D 已获服务量 = gpu_weight × elapsed（2DAS 核心量）
+    /// 2D attained service = gpu_weight × elapsed (2DAS core metric)
     pub fn attained_2d(&self, now: f64) -> f64 {
         self.size.gpu_weight() * (now - self.enqueued_secs).max(0.0)
     }
 
-    /// SLO 剩余比例 ∈ [0, 1]（0 = 超时）
+    /// SLO remaining ratio ∈ [0, 1] (0 = timeout)
     pub fn slo_remaining(&self, now: f64) -> f64 {
         let total = self.slo_deadline - self.enqueued_secs;
         if total <= 0.0 { return 0.0; }
@@ -155,11 +155,11 @@ impl JobMeta {
     }
 }
 
-// ─── §4  TotalOrdScore（BUG-12 fix：NaN 安全的全序封装） ────────────────
+// ─── §4  TotalOrdScore (BUG-12 fix: NaN-safe total ordering wrapper) ────────────────
 //
-// Rust BinaryHeap 要求 Ord（全序），f64 不是全序（NaN != NaN）。
-// TotalOrdScore 将 NaN 映射为 NEG_INFINITY（最低优先级），
-// 使堆行为确定，不引入 UB。
+// Rust BinaryHeap requires Ord (total ordering), f64 is not total ordering (NaN != NaN).
+// TotalOrdScore maps NaN to NEG_INFINITY (lowest priority),
+// making heap behavior deterministic, no UB introduced.
 
 #[derive(Debug, Clone, Copy)]
 pub struct TotalOrdScore(f64);
@@ -180,7 +180,7 @@ impl Ord for TotalOrdScore {
     fn cmp(&self, o: &Self) -> Ordering { self.0.total_cmp(&o.0) }
 }
 
-// ─── §5  Per-space 自适应桶（创新2，BUG-01/02/03/11 fix）─────────────────
+// ─── §5  Per-space Adaptive Buckets (Innovation 2, BUG-01/02/03/11 fix) ──────────────────
 
 pub const B: usize = 20;
 
@@ -188,7 +188,7 @@ pub const B: usize = 20;
 pub struct AdaptiveBuckets {
     pub boundaries:   Vec<f64>,
     pub freq:         Vec<u64>,
-    samples:          VecDeque<f64>,  // BUG-01: O(1) 滑动窗口
+    samples:          VecDeque<f64>,  // BUG-01: O(1) sliding window
     max_samples:      usize,
     pub sample_count: u64,
     last_rebuild:     f64,
@@ -206,7 +206,7 @@ impl AdaptiveBuckets {
         }
     }
 
-    /// O(1) 滑动窗口插入（BUG-01 fix）
+    /// O(1) sliding window insertion (BUG-01 fix)
     pub fn add_sample(&mut self, v: f64, now: f64) {
         if !v.is_finite() || v < 0.0 { return; }
         if self.samples.len() >= self.max_samples {
@@ -252,7 +252,7 @@ impl AdaptiveBuckets {
         (1.0 - (-self.sample_count as f64 / 30.0).exp()).clamp(0.0, 1.0)
     }
 
-    /// P(S ≤ b_{k+1} | S > v)（BUG-02 fix：实际 freq 计数）
+    /// P(S ≤ b_{k+1} | S > v) (BUG-02 fix: actual freq counts)
     pub fn cdf_conditional(&self, v: f64, k: usize) -> f64 {
         let start  = self.bucket_of(v);
         let denom: u64 = self.freq[start..].iter().sum();
@@ -261,7 +261,7 @@ impl AdaptiveBuckets {
         (numer as f64 / denom as f64).clamp(0.0, 1.0)
     }
 
-    /// E[min(S-v, τ) | S > v]，梯形积分（BUG-03 fix）
+    /// E[min(S-v, τ) | S > v], trapezoidal integration (BUG-03 fix)
     pub fn expected_remaining(&self, v: f64, tau: f64) -> f64 {
         if tau <= 0.0 { return 1e-12; }
         let start  = self.bucket_of(v);
@@ -286,7 +286,7 @@ impl AdaptiveBuckets {
     }
 }
 
-// ─── §6  Confidence-weighted 2D-Gittins（创新4，BUG-11 fix）─────────────
+// ─── §6  Confidence-weighted 2D-Gittins (Innovation 4, BUG-11 fix) ──────────────
 
 pub struct AdaptGittins;
 
@@ -297,10 +297,10 @@ impl AdaptGittins {
         (confidence * g + (1.0 - confidence) * l).max(1e-12)
     }
 
-    /// BUG-11 fix：超界任务退化为 LAS score，而非固定常数 1.0
+    /// BUG-11 fix: out-of-bounds tasks degrade to LAS score, not fixed constant 1.0
     fn gittins_index(v: f64, bkt: &AdaptiveBuckets) -> f64 {
         let max_b = bkt.boundaries[B];
-        // BUG-11 fix：v 超出最大桶边界时，先验已失效，退化为 LAS
+        // BUG-11 fix: when v exceeds max bucket boundary, prior becomes invalid, degrade to LAS
         if v >= max_b { return Self::las_score(v); }
 
         let start  = bkt.bucket_of(v);
@@ -323,7 +323,7 @@ impl AdaptGittins {
     fn las_score(v: f64) -> f64 { 1.0 / (v + 1.0) }
 }
 
-// ─── §7  TensorScore（创新1 + 创新3，BUG-07 fix）──────────────────────────
+// ─── §7  TensorScore (Innovation 1 + Innovation 3, BUG-07 fix) ───────────────────────────
 
 pub struct TensorScore;
 
@@ -341,13 +341,13 @@ impl TensorScore {
         (tf * qf * vf).max(FLOOR)
     }
 
-    /// BUG-07 fix：三段分段线性，斜率统一为 1.0，值域严格 [BASE, 1.0]
+    /// BUG-07 fix: three-segment piecewise linear, slope unified to 1.0, range strictly [BASE, 1.0]
     ///
-    ///   slo ∈ [1.0, 0.35]: raw = 1.0 - slo      ∈ [0.00, 0.65]  斜率 1.0
-    ///   slo ∈ [0.35, 0.15]: raw = 0.65+(0.35-slo) ∈ [0.65, 0.85]  斜率 1.0
-    ///   slo ∈ [0.15, 0.0]:  raw = 0.85+(0.15-slo) ∈ [0.85, 1.00]  斜率 1.0
+    ///   slo ∈ [1.0, 0.35]: raw = 1.0 - slo      ∈ [0.00, 0.65]  slope 1.0
+    ///   slo ∈ [0.35, 0.15]: raw = 0.65+(0.35-slo) ∈ [0.65, 0.85]  slope 1.0
+    ///   slo ∈ [0.15, 0.0]:  raw = 0.85+(0.15-slo) ∈ [0.85, 1.00]  slope 1.0
     ///
-    ///   连续性验证：
+    ///   Continuity verification:
     ///     slo=0.35: segment1→0.65, segment2→0.65 ✓
     ///     slo=0.15: segment2→0.85, segment3→0.85 ✓
     pub fn urgency(slo_rem: f64, load: f64) -> f64 {
@@ -362,7 +362,7 @@ impl TensorScore {
         (BASE + Self::dynamic_alpha(load) * raw).clamp(BASE, 1.0)
     }
 
-    /// 动态 α：三段分段线性，断点处严格连续
+    /// Dynamic α: three-segment piecewise linear, strictly continuous at breakpoints
     ///   load=0.00 → α=0.10, load=0.40 → α=0.20, load=0.75 → α=0.60, load=1.00 → α=0.80
     pub fn dynamic_alpha(load: f64) -> f64 {
         if load < 0.40 {
@@ -378,7 +378,7 @@ impl TensorScore {
     pub fn score(e: f64, f: f64, u: f64) -> f64 { e * f * u }
 }
 
-// ─── §8  OverrunTracker（BUG-09 fix）─────────────────────────────────────
+// ─── §8  OverrunTracker (BUG-09 fix) ─────────────────────────────────────
 
 #[derive(Debug, Clone, Default)]
 pub struct OverrunTracker {
@@ -391,14 +391,14 @@ pub struct OverrunTracker {
 impl OverrunTracker {
     pub fn new() -> Self { Self { ewma_decay: 0.1, ..Default::default() } }
 
-    /// BUG-09 fix：先保存旧 ewma，再更新，CUSUM 偏差基于旧值
+    /// BUG-09 fix: save old ewma first, then update, CUSUM deviation based on old value
     pub fn update(&mut self, hint: f64, actual: f64) -> bool {
         let rate     = (actual - hint) / hint.max(1.0);
         let old_ewma = self.ewma_rate;
         self.ewma_rate = ((1.0 - self.ewma_decay) * self.ewma_rate
                          + self.ewma_decay * rate).clamp(-0.5, 3.0);
         self.count += 1;
-        let deviation = rate - old_ewma;          // BUG-09: 用旧 ewma
+        let deviation = rate - old_ewma;          // BUG-09: use old ewma
         self.cusum    = (self.cusum + deviation - 0.5).max(0.0);
         let drift     = self.cusum > 5.0;
         if drift { self.cusum = 0.0; warn!("OverrunTracker: drift detected"); }
@@ -410,13 +410,13 @@ impl OverrunTracker {
     }
 }
 
-// ─── §9  VftRegistry（BUG-08 fix）───────────────────────────────────────
+// ─── §9  VftRegistry (BUG-08 fix) ───────────────────────────────────────
 
 #[derive(Debug, Clone, Default)]
 pub struct VftRegistry {
     user_vft:      HashMap<String, f64>,
     pub global_vt: f64,
-    max_done:      f64,   // BUG-08: 记录已完成任务的最大 VFT
+    max_done:      f64,   // BUG-08: record max VFT of completed tasks
 }
 
 impl VftRegistry {
@@ -431,7 +431,7 @@ impl VftRegistry {
         ((vft - self.global_vt) / (p95 * 1.5).max(1.0)).max(0.0)
     }
 
-    /// BUG-08 fix：active 为空时跳到 max_done，而非停滞在 0
+    /// BUG-08 fix: when active is empty, jump to max_done, not stagnate at 0
     pub fn on_complete(&mut self, done_vft: f64, active: &[f64]) {
         self.max_done = self.max_done.max(done_vft);
         let new_vt = if active.is_empty() {
@@ -445,7 +445,7 @@ impl VftRegistry {
     }
 }
 
-// ─── §10  双桶配额系统 ────────────────────────────────────────────────────
+// ─── §10  Dual-bucket Quota System ────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub struct QuotaBuckets {
@@ -501,7 +501,7 @@ pub enum QuotaError {
     Burst { requested: u64, available: u64 },
 }
 
-// ─── §11  队列条目（BUG-12 fix：TotalOrdScore）────────────────────────────
+// ─── §11  Queue Entries (BUG-12 fix: TotalOrdScore) ─────────────────────────────
 
 struct SoftEntry { score: TotalOrdScore, job: JobMeta, vft: f64 }
 impl PartialEq  for SoftEntry { fn eq(&self, o: &Self) -> bool { self.score == o.score } }
@@ -509,15 +509,15 @@ impl Eq         for SoftEntry {}
 impl PartialOrd for SoftEntry { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
 impl Ord for SoftEntry { fn cmp(&self, o: &Self) -> Ordering { self.score.cmp(&o.score) } }
 
-struct HardEntry { deadline: f64, job: JobMeta } // BUG-13: deadline 由 JobMeta::new 保证有限
+struct HardEntry { deadline: f64, job: JobMeta } // BUG-13: deadline guaranteed finite by JobMeta::new
 impl PartialEq  for HardEntry { fn eq(&self, o: &Self) -> bool { self.deadline == o.deadline } }
 impl Eq         for HardEntry {}
 impl PartialOrd for HardEntry { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
 impl Ord for HardEntry {
-    fn cmp(&self, o: &Self) -> Ordering { o.deadline.total_cmp(&self.deadline) } // 最小堆
+    fn cmp(&self, o: &Self) -> Ordering { o.deadline.total_cmp(&self.deadline) } // min-heap
 }
 
-// ─── §12  ScoreInputs（BUG-06 fix） ──────────────────────────────────────
+// ─── §12  ScoreInputs (BUG-06 fix) ──────────────────────────────────────
 
 pub struct ScoreInputs<'a> {
     pub buckets: &'a AdaptiveBuckets,
@@ -525,7 +525,7 @@ pub struct ScoreInputs<'a> {
     pub load: f64, pub now: f64,
 }
 
-/// BUG-12 fix：末尾 NaN 防御
+/// BUG-12 fix: end-of-line NaN defense
 pub fn adapt_score(job: &JobMeta, inp: &ScoreInputs<'_>) -> f64 {
     let v = job.attained_2d(inp.now);
     let e = TensorScore::efficiency(v, inp.buckets, inp.robust_denom);
@@ -588,8 +588,8 @@ impl<C: Clock> AdaptScheduler<C> {
         self.load_bits.store(f64::to_bits(v.clamp(0.0, 1.0)), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// BUG-04: 整个生命周期只创建一个 JobMeta
-    /// BUG-05: 注册 tx 到 pending_tx，dispatch 时真正传递 SlotHandle
+    /// BUG-04: create only one JobMeta per entire lifecycle
+    /// BUG-05: register tx to pending_tx, truly pass SlotHandle during dispatch
     pub async fn submit(
         &self, user: &str, space: &str, tier: UserTier, size: GpuSize, hint: f64,
     ) -> Result<tokio::sync::oneshot::Receiver<SlotHandle>, QuotaError> {
@@ -617,7 +617,7 @@ impl<C: Clock> AdaptScheduler<C> {
         Ok(rx)
     }
 
-    /// BUG-06 fix：串行获取各锁，不嵌套持有
+    /// BUG-06 fix: acquire locks serially, no nested holding
     async fn build_score(&self, job: &JobMeta, vft: f64, quota: f64) -> f64 {
         let now = self.now();
         let robust_denom = {
@@ -635,17 +635,17 @@ impl<C: Clock> AdaptScheduler<C> {
         score
     }
 
-    /// BUG-14 fix：EDF 批量 dispatch
+    /// BUG-14 fix: EDF batch dispatch
     pub async fn run_loop(s: Arc<AdaptScheduler<C>>) {
         let mut rx = s.notify_rx.clone();
         loop {
             let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
             let now = s.now();
 
-            // ── 硬实时（EDF）──────────────────────────────────────────────
+            // ── Hard Real-time (EDF) ───────────────────────────────────────────────
             {
                 let mut hq = s.hard_q.lock().await;
-                // 清理过期任务
+                // Clean expired jobs
                 while matches!(hq.peek(), Some(e) if e.deadline < now) {
                     if let Some(e) = hq.pop() {
                         s.pending_tx.remove(&e.job.job_id);
@@ -653,20 +653,20 @@ impl<C: Clock> AdaptScheduler<C> {
                         warn!(job_id = e.job.job_id, "EDF job expired");
                     }
                 }
-                // BUG-14 fix：批量收集所有待 dispatch 任务，释放锁后再 dispatch
+                // BUG-14 fix: batch collect all pending dispatch tasks, release lock then dispatch
                 let batch: Vec<JobMeta> = {
                     let mut jobs = Vec::new();
                     while let Some(e) = hq.pop() { jobs.push(e.job); }
                     jobs
                 };
-                drop(hq); // 释放锁
+                drop(hq); // release lock
                 for job in batch {
                     info!(job_id = job.job_id, "EDF dispatch");
                     s.dispatch(&job).await;
                 }
             }
 
-            // ── 软实时（ADAPT Tensor Score）──────────────────────────────
+            // ── Soft Real-time (ADAPT Tensor Score) ───────────────────────────────
             {
                 let mut sq = s.soft_q.lock().await;
                 if sq.is_empty() { continue; }
@@ -734,7 +734,7 @@ impl<C: Clock> AdaptScheduler<C> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// §15  完整测试套件（每个 Bug 都有专属回归测试）
+// §15  Complete Test Suite (Each Bug has dedicated regression test)
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[cfg(test)]
@@ -785,7 +785,7 @@ mod tests {
         let g = AdaptGittins::compute(v, &b, 0.0);
         assert!((g - 1.0/(v+1.0)).abs() < 1e-9, "g={g}");
     }
-    #[test] fn gittins_out_of_bounds_returns_las_not_constant() { // BUG-11 回归
+    #[test] fn gittins_out_of_bounds_returns_las_not_constant() { // BUG-11 regression
         let mut b = AdaptiveBuckets::new();
         for i in 0..50 { b.add_sample(i as f64, 0.0); }
         let max_b = b.boundaries[B];
@@ -805,7 +805,7 @@ mod tests {
     }
 
     // §C  TensorScore
-    #[test] fn urgency_continuous_bounded_monotone() { // BUG-07 回归
+    #[test] fn urgency_continuous_bounded_monotone() { // BUG-07 regression
         let mut prev = TensorScore::urgency(1.0, 0.5);
         for i in (0..=100).rev() {
             let u = TensorScore::urgency(i as f64 / 100.0, 0.5);
@@ -814,7 +814,7 @@ mod tests {
             prev = u;
         }
     }
-    #[test] fn urgency_exact_continuity_at_breakpoints() { // BUG-07 回归
+    #[test] fn urgency_exact_continuity_at_breakpoints() { // BUG-07 regression
         for &bp in &[0.35_f64, 0.15] {
             let lo = TensorScore::urgency(bp + 1e-9, 0.5);
             let hi = TensorScore::urgency(bp - 1e-9, 0.5);
@@ -841,7 +841,7 @@ mod tests {
         assert!(sh > sl * 5.0, "sh={sh:.4} sl={sl:.4}");
     }
 
-    // §D  NaN 安全性（BUG-12 回归）
+    // §D  NaN Safety (BUG-12 regression)
     #[test] fn total_ord_score_nan_is_min() {
         let nan  = TotalOrdScore::new(f64::NAN);
         let zero = TotalOrdScore::new(0.0);
@@ -859,13 +859,13 @@ mod tests {
         assert!(s.is_finite() && s >= 0.0, "s={s}");
     }
 
-    // §E  OverrunTracker（BUG-09 回归）
+    // §E  OverrunTracker (BUG-09 regression)
     #[test] fn overrun_ewma_converges() {
         let mut t = OverrunTracker::new();
         for _ in 0..60 { t.update(10.0, 15.0); }
         assert!((t.ewma_rate - 0.5).abs() < 0.06, "ewma={}", t.ewma_rate);
     }
-    #[test] fn cusum_detects_drift_within_10_steps() { // BUG-09 回归
+    #[test] fn cusum_detects_drift_within_10_steps() { // BUG-09 regression
         let mut t = OverrunTracker::new();
         for _ in 0..30 { t.update(10.0, 10.5); }
         let mut detected = None;
@@ -873,8 +873,8 @@ mod tests {
         assert!(detected.map_or(false, |d| d < 10), "detected={detected:?}");
     }
 
-    // §F  VftRegistry（BUG-08 回归）
-    #[test] fn vft_global_advances_when_active_empty() { // BUG-08 回归
+    // §F  VftRegistry (BUG-08 regression)
+    #[test] fn vft_global_advances_when_active_empty() { // BUG-08 regression
         let mut r = VftRegistry::default();
         let v1 = r.assign("a", 30.0, 1.5); let v2 = r.assign("b", 30.0, 1.0);
         r.on_complete(v1, &[v2]); r.on_complete(v2, &[]);
@@ -898,7 +898,7 @@ mod tests {
     #[test] fn quota_daily_limit() { let mut q = QuotaBuckets::new(UserTier::Free, 0.0); assert!(matches!(q.try_consume(201, 0.0), Err(QuotaError::Daily {..}))); }
     #[test] fn quota_burst_limit()  { let mut q = QuotaBuckets::new(UserTier::Free, 0.0); assert!(matches!(q.try_consume(61,  0.0), Err(QuotaError::Burst  {..}))); }
 
-    // §H  JobMeta（BUG-13 回归）
+    // §H  JobMeta (BUG-13 regression)
     #[test] fn job_meta_invalid_hint_corrected() {
         let c = mc();
         for &bad_hint in &[-5.0_f64, 0.0, f64::NAN, f64::NEG_INFINITY] {
@@ -908,28 +908,28 @@ mod tests {
         }
     }
 
-    // §I  HardEntry 最小堆
+    // §I  HardEntry min-heap
     #[test] fn hard_entry_min_heap() {
         let c = mc();
         let mut h: BinaryHeap<HardEntry> = BinaryHeap::new();
-        // Enterprise hint=60 → deadline=60×1.2=72s（最晚）
+        // Enterprise hint=60 → deadline=60×1.2=72s (latest)
         // Pro hint=10        → deadline=10×1.5=15s
-        // Free hint=5        → deadline=5×2.5=12.5s（最早）
+        // Free hint=5        → deadline=5×2.5=12.5s (earliest)
         for (tier, hint) in [(UserTier::Enterprise, 60.0), (UserTier::Pro, 10.0), (UserTier::Free, 5.0)] {
             let j = job(tier, GpuSize::Large, hint, &c);
             h.push(HardEntry { deadline: j.slo_deadline, job: j });
         }
         let first = h.pop().unwrap();
-        // Free 的 deadline 12.5 < Pro 15 < Enterprise 72，EDF 应先 pop Free
+        // Free's deadline 12.5 < Pro 15 < Enterprise 72, EDF should pop Free first
         assert!(first.deadline < 20.0, "EDF should pop earliest: {}", first.deadline);
     }
 
-    // §J  MockClock（BUG-10 回归）
+    // §J  MockClock (BUG-10 regression)
     #[test] fn urgency_increases_with_mock_time() {
         let c = mc();
         let j = job(UserTier::Pro, GpuSize::Large, 20.0, &c); // SLO=30s
         let u0 = TensorScore::urgency(j.slo_remaining(c.now_secs()), 0.5);
-        c.advance(25.0); // 剩余 5/30 = 16.7%
+        c.advance(25.0); // remaining 5/30 = 16.7%
         let u1 = TensorScore::urgency(j.slo_remaining(c.now_secs()), 0.5);
         assert!(u1 > u0, "{u0:.4} -> {u1:.4}");
     }
@@ -949,8 +949,8 @@ mod tests {
         assert!(adapt_score(&je, &inp) > adapt_score(&jf, &inp));
     }
 
-    // §K  端到端（BUG-14 回归）
-    #[tokio::test] async fn edf_batch_dispatch_all_receive_slot() { // BUG-14 回归
+    // §K  End-to-end (BUG-14 regression)
+    #[tokio::test] async fn edf_batch_dispatch_all_receive_slot() { // BUG-14 regression
         let s = Arc::new(AdaptScheduler::new(mc()));
         tokio::spawn(AdaptScheduler::run_loop(s.clone()));
         let mut rxs = Vec::new();

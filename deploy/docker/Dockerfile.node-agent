@@ -1,0 +1,67 @@
+# ZeroTGPU Node Agent Dockerfile
+# Requires NVIDIA GPU and CUDA runtime
+
+FROM nvidia/cuda:12.1.0-runtime-ubuntu22.04 as base
+
+# Install Rust
+RUN apt-get update && apt-get install -y \
+    curl \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+FROM base as builder
+
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --bin node-agent
+
+FROM nvidia/cuda:12.1.0-runtime-ubuntu22.04
+
+# Install Python and dependencies for Python workers
+RUN apt-get update && apt-get install -y \
+    python3.10 \
+    python3-pip \
+    ca-certificates \
+    libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python packages
+RUN pip3 install --no-cache-dir \
+    torch==2.1.0 \
+    numpy \
+    pillow
+
+RUN useradd -m -u 1000 zerotgpu
+
+WORKDIR /app
+
+# Copy Rust binary
+COPY --from=builder /build/target/release/node-agent /app/node-agent
+
+# Copy Python worker runtime
+COPY worker-runtime/python_worker.py /app/python_worker.py
+RUN chmod +x /app/python_worker.py
+
+# Create directories
+RUN mkdir -p /tmp/zerotgpu/checkpoints /tmp/zerotgpu/aot-cache && \
+    chown -R zerotgpu:zerotgpu /app /tmp/zerotgpu
+
+USER zerotgpu
+
+# gRPC execution port
+EXPOSE 50052
+# Metrics port
+EXPOSE 9091
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:9091/metrics || exit 1
+
+ENTRYPOINT ["/app/node-agent"]

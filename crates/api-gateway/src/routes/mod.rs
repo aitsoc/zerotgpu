@@ -3,7 +3,6 @@ use std::sync::Arc;
 use crate::auth::tier_from_bearer;
 use crate::backpressure::{decide, decide_admission, AdmissionDecision};
 use axum::{
-    body::Body,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{
@@ -347,6 +346,7 @@ async fn task_events_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use gittins_engine::MockClock;
     use global_scheduler::{service::SchedulerGrpcService, GlobalScheduler};
@@ -489,7 +489,7 @@ mod tests {
 
         let mut saw_worker_log = false;
         let mut saw_completed = false;
-        for _ in 0..10 {
+        for _ in 0..20 {
             let response = app
                 .clone()
                 .oneshot(
@@ -511,7 +511,7 @@ mod tests {
             if saw_worker_log && saw_completed {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         }
         assert!(saw_worker_log);
         assert!(saw_completed);

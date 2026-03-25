@@ -1,0 +1,255 @@
+groups:
+  - name: zerotgpu_gpu_alerts
+    interval: 30s
+    rules:
+      - alert: HighGPUUtilization
+        expr: zerogpu_node_gpu_utilization > 0.90
+        for: 5m
+        labels:
+          severity: warning
+          component: gpu
+        annotations:
+          summary: "High GPU utilization on {{ $labels.node_id }}"
+          description: "GPU utilization is {{ $value | humanizePercentage }} on node {{ $labels.node_id }} for more than 5 minutes."
+
+      - alert: CriticalGPUUtilization
+        expr: zerogpu_node_gpu_utilization > 0.95
+        for: 10m
+        labels:
+          severity: critical
+          component: gpu
+        annotations:
+          summary: "Critical GPU utilization on {{ $labels.node_id }}"
+          description: "GPU utilization is {{ $value | humanizePercentage }} on node {{ $labels.node_id }} for more than 10 minutes. Immediate action required."
+
+      - alert: HighGPUTemperature
+        expr: zerogpu_node_gpu_temperature_celsius > 85
+        for: 5m
+        labels:
+          severity: warning
+          component: gpu
+        annotations:
+          summary: "High GPU temperature on {{ $labels.node_id }}"
+          description: "GPU temperature is {{ $value }}°C on node {{ $labels.node_id }}. Normal operating temperature should be below 85°C."
+
+      - alert: CriticalGPUTemperature
+        expr: zerogpu_node_gpu_temperature_celsius > 90
+        for: 2m
+        labels:
+          severity: critical
+          component: gpu
+        annotations:
+          summary: "Critical GPU temperature on {{ $labels.node_id }}"
+          description: "GPU temperature is {{ $value }}°C on node {{ $labels.node_id }}. Risk of thermal throttling or damage."
+
+      - alert: HighGPUMemoryUsage
+        expr: (zerogpu_node_gpu_memory_used_mb / zerogpu_node_gpu_memory_total_mb) > 0.90
+        for: 5m
+        labels:
+          severity: warning
+          component: gpu
+        annotations:
+          summary: "High GPU memory usage on {{ $labels.node_id }}"
+          description: "GPU memory usage is {{ $value | humanizePercentage }} on node {{ $labels.node_id }}."
+
+  - name: zerotgpu_scheduler_alerts
+    interval: 30s
+    rules:
+      - alert: HighQueueDepth
+        expr: zerogpu_scheduler_queue_depth > 100
+        for: 10m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "High queue depth"
+          description: "Queue depth is {{ $value }} tasks, sustained for more than 10 minutes. Consider scaling up GPU capacity."
+
+      - alert: CriticalQueueDepth
+        expr: zerogpu_scheduler_queue_depth > 500
+        for: 5m
+        labels:
+          severity: critical
+          component: scheduler
+        annotations:
+          summary: "Critical queue depth"
+          description: "Queue depth is {{ $value }} tasks. Immediate scaling required."
+
+      - alert: HighDispatchLatency
+        expr: histogram_quantile(0.95, rate(zerogpu_scheduler_dispatch_latency_bucket[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "High dispatch latency"
+          description: "P95 dispatch latency is {{ $value | humanizeDuration }} for more than 5 minutes."
+
+      - alert: CriticalBackpressure
+        expr: zerogpu_scheduler_backpressure_level == 2
+        for: 5m
+        labels:
+          severity: critical
+          component: scheduler
+        annotations:
+          summary: "Critical backpressure level"
+          description: "Scheduler is in critical backpressure mode. Free tier admission is blocked."
+
+      - alert: DegradedDispatches
+        expr: rate(zerogpu_scheduler_dispatch_mode_total{mode="degraded_fallback"}[5m]) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "High rate of degraded dispatches"
+          description: "{{ $value | humanizePercentage }} of dispatches are using degraded fallback mode."
+
+      - alert: FallbackDispatches
+        expr: rate(zerogpu_scheduler_dispatch_mode_total{mode="fallback"}[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          component: scheduler
+        annotations:
+          summary: "Fallback dispatches detected"
+          description: "{{ $value | humanizePercentage }} of dispatches are using fallback mode. No healthy nodes available."
+
+  - name: zerotgpu_fairness_alerts
+    interval: 30s
+    rules:
+      - alert: LowVFTSlackRatio
+        expr: zerogpu_scheduler_vft_slack_ratio < 0.1
+        for: 15m
+        labels:
+          severity: warning
+          component: fairness
+        annotations:
+          summary: "Low VFT slack ratio"
+          description: "VFT slack ratio is {{ $value | humanizePercentage }}. Only {{ $value | humanizePercentage }} of active jobs are within VFT window. Fairness may be compromised."
+
+      - alert: HighOverrunRate
+        expr: zerogpu_scheduler_overrun_rate > 0.3
+        for: 10m
+        labels:
+          severity: warning
+          component: fairness
+        annotations:
+          summary: "High overrun rate for {{ $labels.space_id }}"
+          description: "Overrun rate is {{ $value | humanizePercentage }} for space {{ $labels.space_id }}. Task duration estimates may be inaccurate."
+
+      - alert: CriticalOverrunRate
+        expr: zerogpu_scheduler_overrun_rate > 0.5
+        for: 5m
+        labels:
+          severity: critical
+          component: fairness
+        annotations:
+          summary: "Critical overrun rate for {{ $labels.space_id }}"
+          description: "Overrun rate is {{ $value | humanizePercentage }} for space {{ $labels.space_id }}. Scheduling efficiency is severely degraded."
+
+      - alert: LASDegradedMode
+        expr: zerogpu_scheduler_las_degraded > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: fairness
+        annotations:
+          summary: "Spaces in LAS degraded mode"
+          description: "{{ $value }} space(s) have been degraded to LAS fallback mode for more than 30 minutes."
+
+      - alert: QuotaExhaustion
+        expr: zerogpu_scheduler_quota_used_ratio > 0.95
+        for: 5m
+        labels:
+          severity: warning
+          component: fairness
+        annotations:
+          summary: "User {{ $labels.user_id }} quota nearly exhausted"
+          description: "User {{ $labels.user_id }} has used {{ $value | humanizePercentage }} of their quota."
+
+  - name: zerotgpu_node_alerts
+    interval: 30s
+    rules:
+      - alert: NodeHeartbeatMissing
+        expr: (time() - zerogpu_node_last_heartbeat_seconds) > 120
+        for: 2m
+        labels:
+          severity: critical
+          component: node
+        annotations:
+          summary: "Node {{ $labels.node_id }} heartbeat missing"
+          description: "Node {{ $labels.node_id }} has not sent a heartbeat for {{ $value | humanizeDuration }}. Node may be down."
+
+      - alert: WorkerPoolDegraded
+        expr: zerogpu_node_worker_pool_health < 3
+        for: 5m
+        labels:
+          severity: warning
+          component: node
+        annotations:
+          summary: "Worker pool degraded on {{ $labels.node_id }}"
+          description: "Worker pool health is {{ $value }} on node {{ $labels.node_id }}. Some workers may be unhealthy."
+
+      - alert: WorkerPoolCritical
+        expr: zerogpu_node_worker_pool_health == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: node
+        annotations:
+          summary: "Worker pool critical on {{ $labels.node_id }}"
+          description: "Worker pool health is 0 on node {{ $labels.node_id }}. All workers are unhealthy."
+
+      - alert: HighNodeLoad
+        expr: zerogpu_node_running_jobs > 10
+        for: 10m
+        labels:
+          severity: warning
+          component: node
+        annotations:
+          summary: "High load on {{ $labels.node_id }}"
+          description: "Node {{ $labels.node_id }} is running {{ $value }} jobs. Consider load balancing."
+
+  - name: zerotgpu_capacity_alerts
+    interval: 30s
+    rules:
+      - alert: LowFreeCapacity
+        expr: zerogpu_scheduler_total_free_capacity < 5
+        for: 5m
+        labels:
+          severity: warning
+          component: capacity
+        annotations:
+          summary: "Low free GPU capacity"
+          description: "Only {{ $value }} free GPU slices available across the cluster. Consider scaling up."
+
+      - alert: CriticalFreeCapacity
+        expr: zerogpu_scheduler_total_free_capacity == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: capacity
+        annotations:
+          summary: "No free GPU capacity"
+          description: "No free GPU slices available. All new tasks will be queued."
+
+      - alert: NoActiveNodes
+        expr: zerogpu_scheduler_active_nodes == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: capacity
+        annotations:
+          summary: "No active nodes"
+          description: "No active GPU nodes in the cluster. Service is unavailable."
+
+      - alert: SingleNodeCluster
+        expr: zerogpu_scheduler_active_nodes == 1
+        for: 10m
+        labels:
+          severity: warning
+          component: capacity
+        annotations:
+          summary: "Single node cluster"
+          description: "Only one GPU node is active. No redundancy available."

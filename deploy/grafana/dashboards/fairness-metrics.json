@@ -1,0 +1,249 @@
+{
+  "dashboard": {
+    "title": "ZeroTGPU - Fairness Metrics",
+    "tags": ["zerotgpu", "fairness", "quota"],
+    "timezone": "browser",
+    "schemaVersion": 16,
+    "version": 1,
+    "refresh": "10s",
+    "panels": [
+      {
+        "id": 1,
+        "title": "VFT Slack Ratio",
+        "type": "gauge",
+        "gridPos": {"x": 0, "y": 0, "w": 8, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_vft_slack_ratio",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "showThresholdLabels": false,
+          "showThresholdMarkers": true
+        },
+        "fieldConfig": {
+          "defaults": {
+            "min": 0,
+            "max": 1,
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {"value": 0, "color": "red"},
+                {"value": 0.3, "color": "yellow"},
+                {"value": 0.6, "color": "green"}
+              ]
+            },
+            "unit": "percentunit"
+          }
+        },
+        "description": "Fraction of active jobs within VFT window (higher is better)"
+      },
+      {
+        "id": 2,
+        "title": "Quota Usage by User",
+        "type": "graph",
+        "gridPos": {"x": 8, "y": 0, "w": 16, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_quota_used_ratio",
+            "legendFormat": "{{user_id}}",
+            "refId": "A"
+          }
+        ],
+        "yaxes": [
+          {"format": "percentunit", "label": "Quota Used", "min": 0, "max": 1},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 0,
+        "linewidth": 2,
+        "legend": {"show": true, "values": true, "current": true, "max": true}
+      },
+      {
+        "id": 3,
+        "title": "Task Distribution by Tier",
+        "type": "graph",
+        "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "rate(zerogpu_scheduler_tasks_completed_by_tier{tier=\"free\"}[5m])",
+            "legendFormat": "Free",
+            "refId": "A"
+          },
+          {
+            "expr": "rate(zerogpu_scheduler_tasks_completed_by_tier{tier=\"pro\"}[5m])",
+            "legendFormat": "Pro",
+            "refId": "B"
+          },
+          {
+            "expr": "rate(zerogpu_scheduler_tasks_completed_by_tier{tier=\"enterprise\"}[5m])",
+            "legendFormat": "Enterprise",
+            "refId": "C"
+          }
+        ],
+        "yaxes": [
+          {"format": "ops", "label": "Tasks/sec"},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 1,
+        "linewidth": 2,
+        "stack": true,
+        "legend": {"show": true, "values": true, "current": true, "total": true}
+      },
+      {
+        "id": 4,
+        "title": "Average Wait Time by Tier",
+        "type": "graph",
+        "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "histogram_quantile(0.95, rate(zerogpu_scheduler_wait_time_seconds_bucket{tier=\"free\"}[5m]))",
+            "legendFormat": "Free (p95)",
+            "refId": "A"
+          },
+          {
+            "expr": "histogram_quantile(0.95, rate(zerogpu_scheduler_wait_time_seconds_bucket{tier=\"pro\"}[5m]))",
+            "legendFormat": "Pro (p95)",
+            "refId": "B"
+          },
+          {
+            "expr": "histogram_quantile(0.95, rate(zerogpu_scheduler_wait_time_seconds_bucket{tier=\"enterprise\"}[5m]))",
+            "legendFormat": "Enterprise (p95)",
+            "refId": "C"
+          }
+        ],
+        "yaxes": [
+          {"format": "s", "label": "Wait Time"},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 0,
+        "linewidth": 2,
+        "legend": {"show": true, "values": true, "current": true, "avg": true}
+      },
+      {
+        "id": 5,
+        "title": "Gittins Confidence by Space",
+        "type": "graph",
+        "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_gittins_confidence",
+            "legendFormat": "{{space_id}}",
+            "refId": "A"
+          }
+        ],
+        "yaxes": [
+          {"format": "percentunit", "label": "Confidence", "min": 0, "max": 1},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 0,
+        "linewidth": 2,
+        "legend": {"show": true, "values": true, "current": true}
+      },
+      {
+        "id": 6,
+        "title": "Prior Mode by Space",
+        "type": "table",
+        "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_prior_mode",
+            "format": "table",
+            "instant": true,
+            "refId": "A"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {"Time": true, "__name__": true},
+              "indexByName": {},
+              "renameByName": {
+                "space_id": "Space ID",
+                "mode": "Prior Mode"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": 7,
+        "title": "Overrun Rate by Space",
+        "type": "graph",
+        "gridPos": {"x": 0, "y": 24, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_overrun_rate",
+            "legendFormat": "{{space_id}}",
+            "refId": "A"
+          }
+        ],
+        "yaxes": [
+          {"format": "percentunit", "label": "Overrun Rate"},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 0,
+        "linewidth": 2,
+        "legend": {"show": true, "values": true, "current": true, "avg": true},
+        "alert": {
+          "conditions": [
+            {
+              "evaluator": {"params": [0.3], "type": "gt"},
+              "operator": {"type": "and"},
+              "query": {"params": ["A", "10m", "now"]},
+              "reducer": {"params": [], "type": "avg"},
+              "type": "query"
+            }
+          ],
+          "executionErrorState": "alerting",
+          "frequency": "1m",
+          "handler": 1,
+          "name": "High Overrun Rate",
+          "noDataState": "no_data",
+          "notifications": []
+        }
+      },
+      {
+        "id": 8,
+        "title": "LAS Degraded Spaces",
+        "type": "stat",
+        "gridPos": {"x": 12, "y": 24, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "sum(zerogpu_scheduler_las_degraded)",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "graphMode": "area",
+          "colorMode": "background",
+          "textMode": "value_and_name"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {"value": 0, "color": "green"},
+                {"value": 1, "color": "yellow"},
+                {"value": 5, "color": "red"}
+              ]
+            }
+          }
+        },
+        "description": "Number of spaces degraded to LAS fallback mode"
+      }
+    ]
+  }
+}

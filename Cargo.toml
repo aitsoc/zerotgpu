@@ -18,20 +18,27 @@ authors = ["OpenAI Codex"]
 
 [workspace.dependencies]
 anyhow = "1"
+async-channel = "2"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["http2", "ws"] }
 dashmap = "6"
 etcd-client = "0.14"
+futures = "0.3"
+nvml-wrapper = "0.10"
 prost = "0.13"
 prost-types = "0.13"
 prometheus = { version = "0.13", features = ["process"] }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+statrs = "0.17"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "process", "rt-multi-thread", "sync", "time", "net", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tonic = { version = "0.12", features = ["transport"] }
 tower-http = { version = "0.6", features = ["trace"] }
-tower = { version = "0.5", features = ["limit", "timeout"] }
+tower = { version = "0.5", features = ["limit", "timeout", "util"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }

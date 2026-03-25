@@ -1,0 +1,106 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: zerotgpu-node-agent
+  namespace: zerotgpu
+  labels:
+    app: zerotgpu
+    component: node-agent
+spec:
+  selector:
+    matchLabels:
+      app: zerotgpu
+      component: node-agent
+  template:
+    metadata:
+      labels:
+        app: zerotgpu
+        component: node-agent
+    spec:
+      # Only schedule on GPU nodes
+      nodeSelector:
+        nvidia.com/gpu: "true"
+      
+      # Tolerate GPU taints
+      tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+      
+      hostNetwork: true
+      hostPID: true
+      
+      containers:
+      - name: node-agent
+        image: zerotgpu/node-agent:latest
+        securityContext:
+          privileged: true  # Required for GPU access
+        
+        ports:
+        - name: grpc
+          containerPort: 50052
+          protocol: TCP
+        - name: metrics
+          containerPort: 9091
+          protocol: TCP
+        
+        env:
+        - name: ZEROTGPU_NODE_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: ZEROTGPU_SCHEDULER_ENDPOINT
+          value: "http://zerotgpu-scheduler:50051"
+        - name: ZEROTGPU_EXECUTION_ENDPOINT
+          value: "http://$(ZEROTGPU_NODE_ID):50052"
+        - name: RUST_LOG
+          value: "info"
+        - name: NVIDIA_VISIBLE_DEVICES
+          value: "all"
+        - name: NVIDIA_DRIVER_CAPABILITIES
+          value: "compute,utility"
+        
+        resources:
+          requests:
+            cpu: "2000m"
+            memory: "4Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            cpu: "8000m"
+            memory: "16Gi"
+            nvidia.com/gpu: "1"
+        
+        volumeMounts:
+        - name: checkpoint-storage
+          mountPath: /tmp/zerotgpu/checkpoints
+        - name: aot-cache
+          mountPath: /tmp/zerotgpu/aot-cache
+        - name: dev
+          mountPath: /dev
+        
+        livenessProbe:
+          httpGet:
+            path: /metrics
+            port: 9091
+          initialDelaySeconds: 30
+          periodSeconds: 30
+        
+        readinessProbe:
+          httpGet:
+            path: /metrics
+            port: 9091
+          initialDelaySeconds: 10
+          periodSeconds: 10
+      
+      volumes:
+      - name: checkpoint-storage
+        hostPath:
+          path: /var/lib/zerotgpu/checkpoints
+          type: DirectoryOrCreate
+      - name: aot-cache
+        hostPath:
+          path: /var/lib/zerotgpu/aot-cache
+          type: DirectoryOrCreate
+      - name: dev
+        hostPath:
+          path: /dev

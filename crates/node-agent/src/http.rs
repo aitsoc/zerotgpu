@@ -6,6 +6,7 @@ use axum::{
 use tokio::sync::Mutex;
 
 use crate::heartbeat::build_heartbeat;
+use crate::worker_supervisor::WorkerExitReason;
 use crate::worker_pool::WorkerPool;
 use crate::worker_supervisor::WorkerSupervisor;
 use shared_utils::config::NodeAgentConfig;
@@ -77,11 +78,35 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         heartbeat.execution_endpoint,
     );
     for summary in worker_summaries {
+        let exit_reason = match summary.last_exit_reason {
+            WorkerExitReason::NormalCompletion => "normal",
+            WorkerExitReason::Sigterm => "sigterm",
+            WorkerExitReason::Sigkill => "sigkill",
+            WorkerExitReason::Crash => "crash",
+            WorkerExitReason::Running => "running",
+        };
         body.push_str(&format!(
-            "zerotgpu_node_agent_worker_process_info{{worker_id=\"{}\",healthy=\"{}\",pid=\"{}\"}} 1\n",
+            concat!(
+                "zerotgpu_node_agent_worker_process_info{{",
+                "worker_id=\"{}\",healthy=\"{}\",pid=\"{}\",",
+                "exit_reason=\"{}\",restarts=\"{}\"",
+                "}} 1\n"
+            ),
             summary.worker_id,
             summary.healthy,
-            summary.pid.unwrap_or_default()
+            summary.pid.unwrap_or_default(),
+            exit_reason,
+            summary.restarts,
+        ));
+        if let Some(ts) = summary.last_exit_at {
+            body.push_str(&format!(
+                "zerotgpu_node_agent_worker_last_exit_timestamp{{worker_id=\"{}\"}} {}\n",
+                summary.worker_id, ts
+            ));
+        }
+        body.push_str(&format!(
+            "zerotgpu_node_agent_worker_backoff_secs{{worker_id=\"{}\"}} {}\n",
+            summary.worker_id, summary.backoff_secs
         ));
     }
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], body)
@@ -95,9 +120,12 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_endpoint_exposes_node_metrics() {
+        let pool = WorkerPool::with_default_layout();
+        let workers = pool.workers();
+        let supervisor = WorkerSupervisor::new(&workers);
         let app = app(AppState {
-            pool: Arc::new(Mutex::new(WorkerPool::with_default_layout())),
-            supervisor: WorkerSupervisor::default(),
+            pool: Arc::new(Mutex::new(pool)),
+            supervisor,
             config: NodeAgentConfig::default(),
             execution_endpoint: "http://127.0.0.1:50052".into(),
         });
@@ -114,5 +142,6 @@ mod tests {
         assert!(metrics.contains("zerotgpu_node_agent_running_jobs"));
         assert!(metrics.contains("zerotgpu_node_agent_heartbeat_info"));
         assert!(metrics.contains("zerotgpu_node_agent_worker_process_healthy"));
+        assert!(metrics.contains("exit_reason="));
     }
 }

@@ -46,7 +46,7 @@ mod tests {
         assert_eq!(initial.xlarge_free, 1);
         assert_eq!(initial.utilization, 0.0);
 
-        let worker = pool
+        let token = pool
             .dispatch_execute("node-local:3g.71gb:0", "job-1", 5)
             .expect("worker available");
         let running = build_heartbeat(&config, "http://127.0.0.1:50052", &pool, None);
@@ -56,7 +56,7 @@ mod tests {
         assert_eq!(running.xlarge_free, 1);
         assert!(running.utilization > 0.0);
 
-        pool.release(&worker.slice_id);
+        pool.release(token);
         let released = build_heartbeat(&config, "http://127.0.0.1:50052", &pool, None);
         assert_eq!(released.worker_pool_health, 7);
         assert_eq!(released.running_jobs, 0);

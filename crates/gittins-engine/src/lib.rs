@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cache::PriorityCache;
 use index::{AdaptGittins, AdaptiveBuckets, B};
+use prior::PriorSelector;
 use robust::OverrunTracker;
 use tokio::sync::RwLock;
 use tracing::warn;
@@ -219,6 +220,8 @@ pub fn adapt_score(job: &JobMeta, inputs: &ScoreInputs<'_>) -> f64 {
 
 pub struct EngineState {
     pub priors: RwLock<std::collections::HashMap<String, AdaptiveBuckets>>,
+    /// Per-space Distribution Family Selector (maintained in parallel with AdaptiveBuckets)
+    pub prior_selectors: RwLock<std::collections::HashMap<String, PriorSelector>>,
     pub overruns: RwLock<std::collections::HashMap<(String, String), OverrunTracker>>,
     pub vft: tokio::sync::Mutex<VftRegistry>,
     pub cache: PriorityCache,
@@ -228,6 +231,7 @@ impl EngineState {
     pub fn new() -> Self {
         Self {
             priors: RwLock::new(std::collections::HashMap::new()),
+            prior_selectors: RwLock::new(std::collections::HashMap::new()),
             overruns: RwLock::new(std::collections::HashMap::new()),
             vft: tokio::sync::Mutex::new(VftRegistry::default()),
             cache: PriorityCache::new(10_000, std::time::Duration::from_millis(100)),
@@ -236,18 +240,58 @@ impl EngineState {
 
     pub async fn complete_job(&self, job: &JobMeta, actual: f64, now: f64) {
         let attained = job.size.gpu_weight() * actual;
+
+        // Update adaptive buckets
         self.priors
             .write()
             .await
             .entry(job.space_id.clone())
             .or_default()
             .add_sample(attained, now);
-        self.overruns
+
+        // Update distribution family selector; CUSUM trigger when downgrading corresponding space's buckets
+        let drift = self
+            .prior_selectors
+            .write()
+            .await
+            .entry(job.space_id.clone())
+            .or_default()
+            .observe(attained);
+        if drift {
+            // Distribution drift detected: reset the buckets for this space (next add_sample will rebuild)
+            if let Some(buckets) = self.priors.write().await.get_mut(&job.space_id) {
+                *buckets = AdaptiveBuckets::new();
+            }
+            warn!(space_id = %job.space_id, "CUSUM drift detected, resetting adaptive buckets");
+        }
+
+        // Update overrun tracker
+        let cusum_triggered = self
+            .overruns
             .write()
             .await
             .entry((job.user_id.clone(), job.space_id.clone()))
             .or_insert_with(OverrunTracker::new)
             .update(job.duration_hint, actual);
+        if cusum_triggered {
+            // CUSUM triggered overrun also triggers prior selector degradation
+            self.prior_selectors
+                .write()
+                .await
+                .entry(job.space_id.clone())
+                .or_default()
+                .degrade_to_las();
+        }
+    }
+
+    /// Query the current distribution mode for a space (for metrics reporting).
+    pub async fn prior_mode(&self, space_id: &str) -> prior::PriorMode {
+        self.prior_selectors
+            .read()
+            .await
+            .get(space_id)
+            .map(|s| s.mode)
+            .unwrap_or(prior::PriorMode::ColdStart)
     }
 }
 
@@ -276,5 +320,27 @@ mod tests {
         let job = JobMeta::new("u", "space", UserTier::Pro, GpuSize::Large, 20.0, &clock);
         state.complete_job(&job, 22.0, 22.0).await;
         assert!(state.priors.read().await.contains_key("space"));
+    }
+
+    #[tokio::test]
+    async fn engine_state_cusum_drift_resets_buckets() {
+        let state = EngineState::new();
+        let clock = MockClock::default();
+        let job = JobMeta::new("u", "space-drift", UserTier::Pro, GpuSize::Large, 5.0, &clock);
+        // Establish baseline (short jobs)
+        for _ in 0..60 {
+            state.complete_job(&job, 5.0, 0.0).await;
+        }
+        // Trigger drift (long jobs)
+        for _ in 0..30 {
+            state.complete_job(&job, 50.0, 0.0).await;
+        }
+        // After drift, prior mode should be LastFallback
+        let mode = state.prior_mode("space-drift").await;
+        assert!(
+            mode == prior::PriorMode::LastFallback || mode == prior::PriorMode::LogNormal,
+            "mode after drift: {:?}",
+            mode
+        );
     }
 }

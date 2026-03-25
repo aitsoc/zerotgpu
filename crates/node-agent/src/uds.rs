@@ -173,8 +173,9 @@ async fn handle_worker_connection(
     while let Some(line) = lines.next_line().await? {
         let request: WorkerExecuteRequest = serde_json::from_str(&line)?;
         let mut cache = AotCache::default();
-        let cache_artifact = cache.materialize_local(
-            &format!("{}-{}", request.job_id, worker_id),
+        let key_str = format!("{}-{}", request.job_id, worker_id);
+        let cache_artifact = cache.materialize_local_str(
+            &key_str,
             format!("{uds_root}/aot-cache"),
         );
         let checkpoint = save_checkpoint(&request.job_id, &request.node_id);

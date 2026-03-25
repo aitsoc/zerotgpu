@@ -1,0 +1,33 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Cargo lock file (optional - remove if you want to commit it)
+# Cargo.lock
+
+# Build output
+**/*.so
+**/*.dylib
+**/*.dll
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Rust analyzer
+.rust-analyzer/
+
+# Checkpoint files
+**/*.checkpoint
+/tmp/zerotgpu/
+
+# Log files
+*.log
+
+# Environment variables
+.env
+.env.local

@@ -1,0 +1,210 @@
+{
+  "dashboard": {
+    "title": "ZeroTGPU - Scheduling Performance",
+    "tags": ["zerotgpu", "scheduling", "performance"],
+    "timezone": "browser",
+    "schemaVersion": 16,
+    "version": 1,
+    "refresh": "10s",
+    "panels": [
+      {
+        "id": 1,
+        "title": "Queue Depth",
+        "type": "graph",
+        "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_queue_depth",
+            "legendFormat": "Total Queue Depth",
+            "refId": "A"
+          }
+        ],
+        "yaxes": [
+          {"format": "short", "label": "Tasks"},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 1,
+        "linewidth": 2,
+        "pointradius": 5,
+        "points": false,
+        "bars": false,
+        "stack": false,
+        "percentage": false,
+        "legend": {"show": true, "values": true, "current": true, "max": true},
+        "nullPointMode": "null",
+        "tooltip": {"shared": true, "sort": 0, "value_type": "individual"}
+      },
+      {
+        "id": 2,
+        "title": "Queue Depth by Tier",
+        "type": "graph",
+        "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_queue_depth_by_tier{tier=\"free\"}",
+            "legendFormat": "Free",
+            "refId": "A"
+          },
+          {
+            "expr": "zerogpu_scheduler_queue_depth_by_tier{tier=\"pro\"}",
+            "legendFormat": "Pro",
+            "refId": "B"
+          },
+          {
+            "expr": "zerogpu_scheduler_queue_depth_by_tier{tier=\"enterprise\"}",
+            "legendFormat": "Enterprise",
+            "refId": "C"
+          }
+        ],
+        "yaxes": [
+          {"format": "short", "label": "Tasks"},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 1,
+        "linewidth": 2,
+        "stack": true,
+        "legend": {"show": true, "values": true, "current": true}
+      },
+      {
+        "id": 3,
+        "title": "Dispatch Latency (p50, p95, p99)",
+        "type": "graph",
+        "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "histogram_quantile(0.50, rate(zerogpu_scheduler_dispatch_latency_bucket[5m]))",
+            "legendFormat": "p50",
+            "refId": "A"
+          },
+          {
+            "expr": "histogram_quantile(0.95, rate(zerogpu_scheduler_dispatch_latency_bucket[5m]))",
+            "legendFormat": "p95",
+            "refId": "B"
+          },
+          {
+            "expr": "histogram_quantile(0.99, rate(zerogpu_scheduler_dispatch_latency_bucket[5m]))",
+            "legendFormat": "p99",
+            "refId": "C"
+          }
+        ],
+        "yaxes": [
+          {"format": "s", "label": "Latency"},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 0,
+        "linewidth": 2,
+        "legend": {"show": true, "values": true, "current": true, "max": true}
+      },
+      {
+        "id": 4,
+        "title": "Throughput (Tasks/sec)",
+        "type": "graph",
+        "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "rate(zerogpu_scheduler_tasks_completed_total[1m])",
+            "legendFormat": "Completed",
+            "refId": "A"
+          },
+          {
+            "expr": "rate(zerogpu_scheduler_tasks_submitted_total[1m])",
+            "legendFormat": "Submitted",
+            "refId": "B"
+          }
+        ],
+        "yaxes": [
+          {"format": "ops", "label": "Tasks/sec"},
+          {"format": "short"}
+        ],
+        "xaxis": {"mode": "time"},
+        "lines": true,
+        "fill": 1,
+        "linewidth": 2,
+        "legend": {"show": true, "values": true, "current": true, "avg": true}
+      },
+      {
+        "id": 5,
+        "title": "Dispatch Mode Distribution",
+        "type": "piechart",
+        "gridPos": {"x": 0, "y": 16, "w": 8, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_dispatch_mode_total",
+            "legendFormat": "{{mode}}",
+            "refId": "A"
+          }
+        ],
+        "pieType": "pie",
+        "legend": {"show": true, "values": true, "percentage": true}
+      },
+      {
+        "id": 6,
+        "title": "Backpressure Level",
+        "type": "stat",
+        "gridPos": {"x": 8, "y": 16, "w": 8, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_backpressure_level",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "graphMode": "none",
+          "colorMode": "background",
+          "textMode": "value_and_name"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              {"type": "value", "value": "0", "text": "Normal", "color": "green"},
+              {"type": "value", "value": "1", "text": "Degraded", "color": "yellow"},
+              {"type": "value", "value": "2", "text": "Critical", "color": "red"}
+            ]
+          }
+        }
+      },
+      {
+        "id": 7,
+        "title": "Admission Decision by Tier",
+        "type": "stat",
+        "gridPos": {"x": 16, "y": 16, "w": 8, "h": 8},
+        "targets": [
+          {
+            "expr": "zerogpu_scheduler_admission_decision{tier=\"free\"}",
+            "legendFormat": "Free",
+            "refId": "A"
+          },
+          {
+            "expr": "zerogpu_scheduler_admission_decision{tier=\"pro\"}",
+            "legendFormat": "Pro",
+            "refId": "B"
+          },
+          {
+            "expr": "zerogpu_scheduler_admission_decision{tier=\"enterprise\"}",
+            "legendFormat": "Enterprise",
+            "refId": "C"
+          }
+        ],
+        "options": {
+          "graphMode": "none",
+          "colorMode": "background",
+          "textMode": "value_and_name"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              {"type": "value", "value": "0", "text": "Reject", "color": "red"},
+              {"type": "value", "value": "1", "text": "Allow", "color": "green"}
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

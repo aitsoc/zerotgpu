@@ -1,0 +1,42 @@
+# ZeroTGPU Global Scheduler Dockerfile
+
+FROM rust:1.75-slim as builder
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y \
+    pkg-config \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --bin global-scheduler
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 1000 zerotgpu
+
+WORKDIR /app
+
+COPY --from=builder /build/target/release/global-scheduler /app/global-scheduler
+
+RUN chown -R zerotgpu:zerotgpu /app
+
+USER zerotgpu
+
+# gRPC port
+EXPOSE 50051
+# Metrics port
+EXPOSE 9090
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:9090/metrics || exit 1
+
+ENTRYPOINT ["/app/global-scheduler"]

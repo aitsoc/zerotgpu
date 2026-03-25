@@ -1,107 +1,107 @@
-# ZeroGPU 自托管调度系统
-# 最终顶级设计开发方案 v4.0
+# ZeroGPU Self-Hosted Scheduling System
+# Final Top-Level Design Development Plan v4.0
 # ─────────────────────────────────────────────────────────────────────────────
-# 本文档是所有历史版本的终结版。
-# 理论基础完整，工程路径清晰，无未解决的结构性缺陷。
+# This document is the definitive final version of all historical versions.
+# Complete theoretical foundation, clear engineering path, no unresolved structural defects.
 # ─────────────────────────────────────────────────────────────────────────────
 
 ---
 
-## Part 0：先把历史版本的演化缺陷说清楚
+## Part 0: Clarify the Evolutionary Defects of Historical Versions
 
-| 版本 | 核心算法 | 主要缺陷 |
+| Version | Core Algorithm | Main Defects |
 |------|---------|---------|
-| v1.0 | MLFQ + EDF 混合 | 纯经验堆砌，无理论最优性，频繁抢占导致 KV cache offload 成本失控 |
-| v2.0 | Robust Weighted Gittins | 只优化均值，P99 无保证；公平性无有限上界；先验分布假设 LogNormal 过于简单 |
-| v3.0 | RWG + 双目标 + VFT | 三处修复正确，但遗漏了一个关键维度：**2D 服务量（GPU数 × 时间）** 未纳入 Gittins 计算，在多 MIG 切片并行时产生系统性偏差 |
+| v1.0 | MLFQ + EDF hybrid | Pure empirical stacking, no theoretical optimality, frequent preemption causes KV cache offload cost out of control |
+| v2.0 | Robust Weighted Gittins | Only optimizes mean, no P99 guarantee; fairness has no finite upper bound; prior distribution assumption LogNormal too simple |
+| v3.0 | RWG + Dual-Objective + VFT | Three fixes correct, but missed a key dimension: **2D service volume (GPU count × time)** not included in Gittins calculation, causing systematic bias in multi-MIG slice parallelism |
 
-**v3.0 的遗漏问题**：
+**v3.0 Omission Problem**:
 
-ZeroGPU 中 xlarge（7g.141gb）任务占用的资源是 large（3g.71gb）的 2 倍。
-v3.0 的 Gittins Index 只基于时间维度计算，忽略了 GPU 数量这个空间维度。
+In ZeroGPU, xlarge (7g.141gb) tasks occupy 2x the resources of large (3g.71gb).
+v3.0's Gittins Index is calculated based only on the time dimension, ignoring the GPU count spatial dimension.
 
-Tiresias 的 2DAS 调度器同时考虑了 DDL 任务的空间维度（GPU 需求量）和时间维度（已执行时间），
-其两个调度算法——Discretized 2D-LAS 和 Discretized 2D-Gittins Index——可以在无信息
-和有部分信息时分别最小化平均 JCT，且实验表明性能与使用完整信息的理想解相当。
+Tiresias's 2DAS scheduler considers both the spatial dimension (GPU demand) and temporal dimension (execution time) of DDL tasks.
+Its two scheduling algorithms—Discretized 2D-LAS and Discretized 2D-Gittins Index—can minimize average JCT respectively when there's no information or partial information,
+and experiments show performance comparable to ideal solutions using complete information.
 
-v4.0 的核心升级：将 Gittins Index 从 1D（时间）升级为 **2D（GPU资源量 × 时间）**，
-完成与 Tiresias 2D-Gittins 的理论对齐，同时保留 v3.0 的所有修复。
+The core upgrade in v4.0: Upgrade Gittins Index from 1D (time) to **2D (GPU resource volume × time)**,
+completing theoretical alignment with Tiresias 2D-Gittins while retaining all v3.0 fixes.
 
 ---
 
-## Part 1：完整理论栈（终版）
+## Part 1: Complete Theoretical Stack (Final Version)
 
-### 1.1 算法选择的完整推导链
+### 1.1 Complete Derivation Chain for Algorithm Selection
 
 ```
-基础模型: M/G/k 多服务器队列（k = MIG 切片数）
+Base Model: M/G/k multi-server queue (k = MIG slice count)
 
-Step 1: 任务大小已知时的最优解
-    → SRPT（Shortest Remaining Processing Time）
-    → 在 M/G/1 中最小化均值响应时间（已证明）
-    → 在 M/G/k 重载极限下渐近最优（已证明）
+Step 1: Optimal solution when task size is known
+    → SRPT (Shortest Remaining Processing Time)
+    → Minimizes mean response time in M/G/1 (proven)
+    → Asymptotically optimal under heavy load in M/G/k (proven)
 
-Step 2: 任务大小未知时的最优解
-    → Gittins Index Policy（M/G/1 下严格最优，已证明）
-    → Discretized 2D-Gittins（M/G/k 多 GPU 场景，Tiresias NSDI 2019，实验最优）
-    → 当大小分布未知时，LAS（Least Attained Service）是 Gittins 的无信息退化版
+Step 2: Optimal solution when task size is unknown
+    → Gittins Index Policy (strictly optimal in M/G/1, proven)
+    → Discretized 2D-Gittins (M/G/k multi-GPU scenario, Tiresias NSDI 2019, experimentally optimal)
+    → When size distribution is unknown, LAS (Least Attained Service) is Gittins' uninformative degenerate version
 
-Step 3: ZeroGPU 的"半已知"特性
-    → duration_hint 提供先验，但可能不准确
-    → → 有信息时用 2D-Gittins，先验不可信时退化为 2D-LAS
-    → → Robust 修正确保先验错误时不产生无界损失
+Step 3: ZeroGPU's "semi-known" characteristics
+    → duration_hint provides prior, but may be inaccurate
+    → → Use 2D-Gittins when there's information, degrade to 2D-LAS when prior is unreliable
+    → → Robust modification ensures bounded loss when prior is wrong
 
-Step 4: 多租户权重
-    → 纯 Gittins 只优化系统均值，不区分用户价值
-    → → Weighted 2D-Gittins：将 W_j 乘入服务量计算
-    → → VFT 约束：确保 Free 用户有有限等待上界
+Step 4: Multi-tenant weights
+    → Pure Gittins only optimizes system mean, doesn't distinguish user value
+    → → Weighted 2D-Gittins: multiply W_j into service volume calculation
+    → → VFT constraint: ensure Free users have finite waiting time upper bound
 
-Step 5: 多目标（均值 + 尾延迟）
-    → 双目标优先级函数：α×Gittins + (1-α)×tail_urgency
-    → 硬实时 EDF 队列：SLO 临近时绝对优先
+Step 5: Multi-objective (mean + tail latency)
+    → Dual-objective priority function: α×Gittins + (1-α)×tail_urgency
+    → Hard real-time EDF queue: absolute priority when SLO is approaching
 
-最终算法名称: Weighted 2D-Gittins+ (W2DG+)
+Final algorithm name: Weighted 2D-Gittins+ (W2DG+)
 ```
 
-### 1.2 ZeroGPU 特有的 2D 服务量定义
+### 1.2 ZeroGPU-Specific 2D Service Volume Definition
 
-在 Tiresias 的 2DAS 框架中：
+In Tiresias's 2DAS framework:
 
 ```
 attained_service_2d(j) = gpu_count(j) × elapsed_time(j)
 
-对于 ZeroGPU:
-    large  任务（3g.71gb）：gpu_weight = 1.0
-    xlarge 任务（7g.141gb）：gpu_weight = 2.0
+For ZeroGPU:
+    large tasks (3g.71gb): gpu_weight = 1.0
+    xlarge tasks (7g.141gb): gpu_weight = 2.0
 
-因此:
+Therefore:
     attained_2d(j) = gpu_weight(j) × elapsed_secs(j)
 
-2D-Gittins Index（离散桶近似）:
-    基于 attained_2d 而非单纯 elapsed_time 查分位数桶
+2D-Gittins Index (discrete bucket approximation):
+    Based on attained_2d rather than pure elapsed_time lookup quantile bucket
     
-    桶划分: b_i = F^{-1}(i/B) 其中 F 是 attained_2d 的 CDF
-    B = 20 桶（Tiresias 和 SageSched 均验证的最优值）
+    Bucket division: b_i = F^{-1}(i/B) where F is the CDF of attained_2d
+    B = 20 buckets (optimal value validated by both Tiresias and SageSched)
 
-为什么 2D 更好:
-    xlarge 任务的 attained_service 增长速度是 large 的 2 倍
-    → 相同真实时间下，xlarge 任务更快"老化"，自动获得更高优先级
-    → 防止 xlarge 任务因消耗更多资源而被系统性歧视
-    → 与用户配额中的 2× 消耗对齐，形成自洽的公平性模型
+Why 2D is better:
+    xlarge tasks' attained_service grows at 2× the rate of large tasks
+    → Under same real time, xlarge tasks "age" faster, automatically gaining higher priority
+    → Prevents xlarge tasks from being systematically discriminated due to consuming more resources
+    → Aligns with 2× consumption in user quotas, forming self-consistent fairness model
 ```
 
-### 1.3 完整优先级函数（终版）
+### 1.3 Complete Priority Function (Final Version)
 
 ```
-─── 主优先级（软实时队列） ────────────────────────────────────────────────────
+─── Primary Priority (Soft Real-time Queue) ────────────────────────────────────────────────────
 
 Final_Priority(j, t) =
 
-  [效率项] α × W_j × Robust_2DGittins(j, attained_2d(j))
+  [Efficiency Term] α × W_j × Robust_2DGittins(j, attained_2d(j))
 
-+ [尾延迟项] (1-α) × tail_urgency(j, t)
++ [Tail Latency Term] (1-α) × tail_urgency(j, t)
 
-  其中:
+  Where:
 
   Robust_2DGittins(j, v) =
       2DGittins_Index(j, v)
@@ -111,30 +111,30 @@ Final_Priority(j, t) =
   W_j = tier_weight(j) × quota_weight(remaining_ratio_j)
 
   tier_weight: Enterprise=3.0, Pro=1.5, Free=1.0
-  quota_weight(r): 线性插值 [0.2, 1.0]，r=剩余配额比例
+  quota_weight(r): Linear interpolation [0.2, 1.0], r=remaining quota ratio
 
   tail_urgency(j, t) =
     0                               if t < 0.65 × SLO(j)
     sigmoid(10 × (t/SLO(j) - 0.65)) if 0.65 ≤ t/SLO(j) < 0.85
-    → 强制移入硬实时 EDF 队列       if t ≥ 0.85 × SLO(j)
+    → Forcibly move to hard real-time EDF queue       if t ≥ 0.85 × SLO(j)
 
-  α = 0.65（均值偏重），λ = 0.5（Robust 系数）
+  α = 0.65 (mean-biased), λ = 0.5 (Robust coefficient)
 
-─── 硬实时队列（EDF） ──────────────────────────────────────────────────────────
+─── Hard Real-time Queue (EDF) ──────────────────────────────────────────────────────────
 
-  触发条件: t ≥ 0.85 × SLO(j)
-  排序规则: min(deadline)  绝对抢占所有软实时任务
+  Trigger condition: t ≥ 0.85 × SLO(j)
+  Ordering rule: min(deadline), absolutely preempts all soft real-time tasks
 
-─── 降级回路（LAS 模式） ───────────────────────────────────────────────────────
+─── Degradation Circuit (LAS Mode) ───────────────────────────────────────────────────────
 
-  触发条件: overrun_rate(space_id) > 2.0 或 CUSUM 变点检测触发
-  临时切换: 用 attained_2d 直接作为优先级的倒数（2D-LAS，无信息模式）
-  恢复条件: 新样本收集到 20 个后，自动切回 2D-Gittins 模式
+  Trigger condition: overrun_rate(space_id) > 2.0 or CUSUM change point detection triggers
+  Temporary switch: Use attained_2d directly as inverse of priority (2D-LAS, uninformative mode)
+  Recovery condition: Automatically switch back to 2D-Gittins mode after collecting 20 new samples
 ```
 
 ---
 
-## Part 2：完整系统架构（终版）
+## Part 2: Complete System Architecture (Final Version)
 
 ```
 ┌───────────────────────────────────────────────────────────────────────────────┐
@@ -147,52 +147,52 @@ Final_Priority(j, t) =
 │                          API GATEWAY  (Axum + Tower)                           │
 │                                                                                │
 │  ┌─────────────────┐  ┌──────────────────────┐  ┌────────────────────────┐  │
-│  │ JWT 身份验证     │  │ 双指标背压控制器       │  │ 路由                   │  │
-│  │ tier 识别        │  │ MIG_util × QueueDepth │  │ /predict /logs         │  │
-│  │ quota 快照读取   │  │ 0.88 → HTTP 429       │  │ /status /metrics       │  │
-│  │ (Redis ~0.2ms)  │  │ 含 queue_position     │  │ WebSocket 日志流       │  │
+│  │ JWT Auth        │  │ Dual-Metric Backpress│  │ Routing                │  │
+│  │ tier识别        │  │ MIG_util × QueueDepth │  │ /predict /logs         │  │
+│  │ quota snapshot  │  │ 0.88 → HTTP 429       │  │ /status /metrics       │  │
+│  │ (Redis ~0.2ms)  │  │ incl. queue_position  │  │ WebSocket log stream   │  │
 │  └─────────────────┘  └──────────────────────┘  └────────────────────────┘  │
 └────────────────────────────────┬──────────────────────────────────────────────┘
                                  │ tonic gRPC
 ┌────────────────────────────────▼──────────────────────────────────────────────┐
-│                     GLOBAL SCHEDULER  (核心，终版)                              │
+│                     GLOBAL SCHEDULER  (Core, Final Version)                    │
 │                                                                                │
 │  ┌──────────────────────────────────────────────────────────────────────────┐ │
-│  │                  W2DG+ 调度引擎（三层决策）                                │ │
+│  │                  W2DG+ Scheduling Engine (3-Layer Decision)               │ │
 │  │                                                                          │ │
-│  │  Layer-A  公平性约束（VFT）                                               │ │
-│  │    候选集 = { j : VFT(j) < global_vt + SLACK }                          │ │
+│  │  Layer-A  Fairness Constraint (VFT)                                      │ │
+│  │    Candidate Set = { j : VFT(j) < global_vt + SLACK }                   │ │
 │  │    SLACK  = P95(duration_hint) × fairness_slack(1.5)                    │ │
 │  │                                                                          │ │
-│  │  Layer-B  效率排序（W2DG+）                                              │ │
+│  │  Layer-B  Efficiency Ranking (W2DG+)                                     │ │
 │  │    Priority = α × W_j × Robust_2DGittins + (1-α) × tail_urgency        │ │
-│  │    2DGittins 在 B=20 离散桶上计算，~1μs per call                        │ │
+│  │    2DGittins computed on B=20 discrete buckets, ~1μs per call          │ │
 │  │                                                                          │ │
-│  │  Layer-C  硬实时保护（EDF）                                              │ │
-│  │    t ≥ 0.85×SLO → 移入 EDF 队列 → 绝对抢占                             │ │
+│  │  Layer-C  Hard Real-time Protection (EDF)                                │ │
+│  │    t ≥ 0.85×SLO → Move to EDF queue → Absolute preemption              │ │
 │  └──────────────────────────────────────────────────────────────────────────┘ │
 │                                                                                │
 │  ┌──────────────────────┐  ┌──────────────────────┐  ┌─────────────────────┐ │
 │  │  Adaptive Prior DB   │  │  VFT Registry         │  │  Overrun Tracker    │ │
 │  │  per space_id:       │  │  per user_id:         │  │  per (user,space):  │ │
-│  │  · 分布族自动选择     │  │  · virtual_finish_t   │  │  · EWMA overrun_r   │ │
-│  │    (KS检验，4族)      │  │  · global_virtual_clk │  │  · CUSUM 变点检测   │ │
-│  │  · CUSUM 变点检测     │  │  · fairness_slack     │  │  · LAS 降级触发     │ │
-│  │  · EWMA + 突变重置   │  └──────────────────────┘  └─────────────────────┘ │
+│  │  · Distribution auto │  │  · virtual_finish_t   │  │  · EWMA overrun_r   │ │
+│  │    (KS test, 4 fam)  │  │  · global_virtual_clk │  │  · CUSUM detection  │ │
+│  │  · CUSUM detection   │  │  · fairness_slack     │  │  · LAS degradation  │ │
+│  │  · EWMA +突变重置   │  └──────────────────────┘  └─────────────────────┘ │
 │  └──────────────────────┘                                                      │
 │                                                                                │
 │  ┌─────────────────────────────────────────────────────────────────────────┐  │
-│  │  双桶配额系统                                                             │  │
-│  │  · 令牌桶（burst）+ 滑动窗口（daily）                                    │  │
-│  │  · 精确退款：实际用时 < hint 时退还差额                                   │  │
-│  │  · xlarge 任务消耗 2× 配额（对齐官方规则）                               │  │
+│  │  Dual-Bucket Quota System                                                │  │
+│  │  · Token bucket (burst) + Sliding window (daily)                        │  │
+│  │  · Precise refund: refund difference when actual < hint                 │  │
+│  │  · xlarge tasks consume 2× quota (aligned with official rules)          │  │
 │  └─────────────────────────────────────────────────────────────────────────┘  │
 │                                                                                │
-│  etcd: NodeStatus 持久化 · Prior DB 持久化 · 分布式选主 · CheckpointHandle    │
+│  etcd: NodeStatus persistence · Prior DB persistence · Distributed election  │
 └──────────────────────┬──────────────────────────────┬─────────────────────────┘
                        │ gRPC ScheduleCommand          │ gRPC ScheduleCommand
 ┌──────────────────────▼──────────────┐  ┌─────────────▼───────────────────────┐
-│         NODE AGENT  (节点执行层)     │  │         NODE AGENT  (节点执行层)    │
+│         NODE AGENT  (Execution Layer)│  │         NODE AGENT  (Execution Layer)
 │         H200  MIG enabled           │  │         H200  MIG enabled           │
 │                                     │  │                                     │
 │  Pre-warmed Worker Pool             │  │  Pre-warmed Worker Pool             │
@@ -201,60 +201,61 @@ Final_Priority(j, t) =
 │  │3g  3g  3g  3g  3g  3g  7g   │   │  │  │3g  3g  3g  3g  3g  3g  7g   │  │
 │  │MIG MIG MIG MIG MIG MIG MIG  │   │  │  │MIG MIG MIG MIG MIG MIG MIG  │  │
 │  └──────────────────────────────┘   │  │  └──────────────────────────────┘  │
-│  · fork前完成，CUDA Context永久持有  │  │  · 共享内存权重（mmap, MAP_SHARED） │
-│  · UDS 任务分发（零拷贝）            │  │  · cudaIpcMemHandle 结果回传        │
+│  · CUDA Context permanently held     │  │  · Shared memory weights          │
+│    before fork                       │  │    (mmap, MAP_SHARED)             │
+│  · UDS task dispatch (zero-copy)     │  │  · cudaIpcMemHandle result return │
 │                                     │  │                                     │
 │  MIG Profile Affinity               │  │  AoT Compile Cache                  │
 │  6×3g.71gb + 1×7g.141gb            │  │  · Content-Addressable (.so)        │
-│  动态自适应（流量预测驱动）           │  │  · L1: Worker内存 / L2: NVMe        │
-│                                     │  │  · L3: etcd索引 + 对象存储          │
-│  软抢占（3级）                       │  │                                     │
+│  Dynamic adaptive (traffic-predict)  │  │  · L1: Worker mem / L2: NVMe       │
+│                                     │  │  · L3: etcd index + object store   │
+│  Soft Preemption (3-level)           │  │                                     │
 │  · L1: safe-point checkpoint        │  │  GPU Page Table                     │
-│  · L2: SIGTERM + 部分结果           │  │  Empty→Loading→Active→              │
-│  · L3: SIGKILL（超时兜底）           │  │  Evictable→Cold                    │
+│  · L2: SIGTERM + partial result     │  │  Empty→Loading→Active→             │
+│  · L3: SIGKILL (timeout fallback)   │  │  Evictable→Cold                    │
 └─────────────────────────────────────┘  └─────────────────────────────────────┘
 ```
 
 ---
 
-## Part 3：核心子系统详细设计（终版）
+## Part 3: Core Subsystem Detailed Design (Final Version)
 
-### 3.1 W2DG+ 引擎（gittins-engine crate）
+### 3.1 W2DG+ Engine (gittins-engine crate)
 
 ```
-模块结构:
+Module Structure:
 
   gittins-engine/
-  ├── prior.rs       — 自适应先验分布（4种分布族 + CUSUM）
-  ├── index.rs       — 2D-Gittins Index 离散桶计算
-  ├── robust.rs      — Robust 修正（overrun penalty）
-  ├── vft.rs         — 虚拟完成时间公平性约束
-  ├── cache.rs       — Index 计算结果 LRU 缓存（TTL=100ms）
-  └── lib.rs         — 统一接口
+  ├── prior.rs       — Adaptive prior distribution (4 distribution families + CUSUM)
+  ├── index.rs       — 2D-Gittins Index discrete bucket computation
+  ├── robust.rs      — Robust correction (overrun penalty)
+  ├── vft.rs         — Virtual finish time fairness constraint
+  ├── cache.rs       — Index computation result LRU cache (TTL=100ms)
+  └── lib.rs         — Unified interface
 
-关键接口:
+Key Interfaces:
 
   trait W2DGittinsEngine {
-      // 注册新任务，建立先验分布
+      // Register new task, establish prior distribution
       fn register(&mut self, job: &JobMeta) -> JobId;
 
-      // 计算当前优先级（热路径，要求 < 2μs）
+      // Compute current priority (hot path, requires < 2μs)
       fn priority(&self, job_id: JobId, elapsed: Duration) -> f64;
 
-      // 任务完成，更新后验 + overrun 记录
+      // Task completion, update posterior + overrun record
       fn complete(&mut self, job_id: JobId, actual: Duration);
 
-      // 触发 LAS 降级（先验失效时）
+      // Trigger LAS degradation (when prior becomes invalid)
       fn degrade_to_las(&mut self, space_id: &SpaceId);
   }
 
-2D 桶计算细节:
+2D Bucket Calculation Details:
 
   attained_2d = gpu_weight × elapsed_secs
       large:  gpu_weight = 1.0
       xlarge: gpu_weight = 2.0
 
-  桶边界（B=20）:
+  Bucket boundaries (B=20):
       b_i = F^{-1}(i/20)  where F = CDF of attained_2d prior
 
   2DGittins(j, v=attained_2d):
@@ -263,259 +264,259 @@ Final_Priority(j, t) =
           ─────────────────────────────────
           E[min(S_j - v, b_k - v) | S_j > v]
 
-  LRU 缓存:
+  LRU Cache:
       key = (job_id, attained_2d.floor() as u64)
-      容量 = 10000 条目，TTL = 100ms
+      Capacity = 10000 entries, TTL = 100ms
 ```
 
-### 3.2 自适应先验分布系统
+### 3.2 Adaptive Prior Distribution System
 
 ```
-分布族候选（4种，覆盖真实 GPU 任务的所有形态）:
+Distribution Family Candidates (4 types, covering all forms of real GPU tasks):
 
   1. LogNormal(μ, σ²)
-     适用: 普通图像生成，execution time ≈ hint
-     判别: KS statistic < 0.10
+     Applicable: Normal image generation, execution time ≈ hint
+     Discriminant: KS statistic < 0.10
 
   2. Weibull(k, λ)
-     适用: 存在超时截断的任务（ZeroGPU 60s 硬截止）
-     判别: KS statistic 最小且 k < 1（递减失效率）
+     Applicable: Tasks with timeout truncation (ZeroGPU 60s hard cutoff)
+     Discriminant: KS statistic minimum and k < 1 (decreasing failure rate)
 
   3. Pareto(α, x_min)
-     适用: 重尾任务（长视频生成，复杂推理链）
-     判别: Tail index α < 2（无限方差重尾）
+     Applicable: Heavy-tailed tasks (long video generation, complex reasoning chains)
+     Discriminant: Tail index α < 2 (infinite variance heavy tail)
 
   4. MixtureGaussian(μ₁,σ₁,μ₂,σ₂,π)
-     适用: 双峰分布（Space 支持两种截然不同的操作模式）
-     判别: 前三种 KS > 0.15 时触发
+     Applicable: Bimodal distribution (Space supports two completely different operation modes)
+     Discriminant: Triggered when first three KS > 0.15
 
-更新策略:
-  - 正常模式: 每 50 次样本执行一次 KS 检验，重新选择分布族
-  - EWMA 更新: 参数在线更新，decay = 0.05（约 20 个样本稳定）
-  - CUSUM 变点检测: threshold_k=0.5, threshold_h=5.0
-    触发时: 重置为全局均值，丢弃空间 prior，快速重收敛
+Update Strategy:
+  - Normal mode: Execute KS test every 50 samples, reselect distribution family
+  - EWMA update: Online parameter update, decay = 0.05 (stabilizes after ~20 samples)
+  - CUSUM change point detection: threshold_k=0.5, threshold_h=5.0
+    When triggered: Reset to global mean, discard space prior, fast reconvergence
 
-冷启动（无历史数据）:
-  全局先验: duration_hint × α（α 从全集群实测标定，初始 1.15）
-  最少 5 个样本后启用空间级 prior
+Cold Start (no historical data):
+  Global prior: duration_hint × α (α calibrated from cluster-wide measurements, initial 1.15)
+  Enable space-level prior after at least 5 samples
 ```
 
-### 3.3 VFT 公平性约束层
+### 3.3 VFT Fairness Constraint Layer
 
 ```
-核心数据结构:
+Core Data Structure:
 
   struct VftRegistry {
-      // per user: 虚拟完成时间（累计服务量）
+      // per user: virtual finish time (cumulative service volume)
       user_vft:   HashMap<UserId, f64>,
-      // 全局虚拟时钟（活跃任务中最小的 VFT）
+      // global virtual clock (minimum VFT among active tasks)
       global_vt:  f64,
   }
 
-  // 任务入队时计算 VFT
+  // Compute VFT when task enqueues
   fn enqueue_vft(user: UserId, hint: f64, weight: f64) -> f64 {
       let vft = max(global_vt, user_vft[user]) + hint / weight;
       user_vft[user] = vft;
       vft
   }
 
-调度过滤（每次调度循环开始时）:
-  候选集 = queue.iter()
+Scheduling Filter (at start of each scheduling cycle):
+  Candidate Set = queue.iter()
     .filter(|j| j.vft < global_vt + SLACK)
     .collect()
 
-  SLACK = P95_hint × 1.5  （每 5 分钟从历史数据更新一次）
+  SLACK = P95_hint × 1.5  (updated from historical data every 5 minutes)
 
-  若候选集为空（所有任务 VFT 均超出 SLACK）:
-    临时扩大 SLACK × 2，避免死锁
+  If candidate set is empty (all tasks' VFT exceeds SLACK):
+    Temporarily expand SLACK × 2 to avoid deadlock
 
-任务完成后:
+After Task Completion:
   global_vt = active_tasks.iter().map(|j| j.vft).min()
            .unwrap_or(global_vt)
 
-可证明上界（Free 用户）:
-  最大等待 ≤ 理想等待 × (1 + SLACK × W_Enterprise/W_Free)
-           = 理想等待 × (1 + 1.5 × 3) = 5.5×
-  这是一个确定性有限上界
+Provable Upper Bound (Free users):
+  Maximum waiting ≤ ideal waiting × (1 + SLACK × W_Enterprise/W_Free)
+                  = ideal waiting × (1 + 1.5 × 3) = 5.5×
+  This is a deterministic finite upper bound
 ```
 
-### 3.4 Pre-warmed Worker Pool（节点执行层）
+### 3.4 Pre-warmed Worker Pool (Node Execution Layer)
 
 ```
-启动序列（关键：所有 fork 必须在任何 CUDA 调用前完成）:
+Startup Sequence (critical: all forks must complete before any CUDA calls):
 
-  T=0  Node Agent 进程启动
-  T=1  加载模型权重 → mmap(MAP_SHARED | MAP_POPULATE)
-       权重只读，fork 后 CoW 零额外内存
-  T=2  fork() × N  （N = MIG 切片数，通常 7）
-       每个 Worker 设置 CUDA_VISIBLE_DEVICES = MIG-UUID-i
-  T=3  每个 Worker 初始化 CUDA Context（~500ms，并行执行）
-  T=4  Worker 通过 cudaIpcOpenMemHandle 访问权重
-  T=5  Worker 进入 IDLE 循环（Unix Domain Socket 监听）
-  T≈3s Worker Pool Ready，上报心跳
+  T=0  Node Agent process starts
+  T=1  Load model weights → mmap(MAP_SHARED | MAP_POPULATE)
+       Weights are read-only, CoW zero extra memory after fork
+  T=2  fork() × N  (N = MIG slice count, typically 7)
+       Each Worker sets CUDA_VISIBLE_DEVICES = MIG-UUID-i
+  T=3  Each Worker initializes CUDA Context (~500ms, executed in parallel)
+  T=4  Worker accesses weights via cudaIpcOpenMemHandle
+  T=5  Worker enters IDLE loop (Unix Domain Socket listening)
+  T≈3s Worker Pool Ready, report heartbeat
 
-任务分发（热路径，目标 < 1ms）:
-  1. 收到 ScheduleCommand（含 MIG slice_id）
-  2. 查 slice_id → worker_idx（O(1) 数组索引）
-  3. UDS 写入 TaskRequest（序列化 protobuf，< 1KB）
-  4. Worker 执行推理
-  5. 结果通过 cudaIpcMemHandle 写入共享 GPU 内存
-  6. Worker UDS 回复 TaskResult（含内存句柄）
-  7. Node Agent 通知 Scheduler 切片已空闲（watch::channel）
+Task Dispatch (hot path, target < 1ms):
+  1. Receive ScheduleCommand (contains MIG slice_id)
+  2. Lookup slice_id → worker_idx (O(1) array indexing)
+  3. Write TaskRequest to UDS (serialized protobuf, < 1KB)
+  4. Worker executes inference
+  5. Result written to shared GPU memory via cudaIpcMemHandle
+  6. Worker replies TaskResult via UDS (contains memory handle)
+  7. Node Agent notifies Scheduler slice is idle (watch::channel)
 
-软抢占（3级，关键新增）:
+Soft Preemption (3-level, critical addition):
 
-  Level-1（协作式，优先）:
-    条件: 高优先级 Enterprise 任务抢占 Free 任务
-    流程: Scheduler → Node Agent → UDS → Worker 设置 preempt_flag
-          Worker 在下一个 attention layer 边界检查 flag
-          序列化中间状态（激活值 + KV Cache）→ CPU 内存 (~10-50ms)
-          向 Scheduler 返回 CheckpointHandle
-          释放 MIG 切片
-    恢复: 新 Worker 加载 CheckpointHandle，从断点继续
+  Level-1 (Collaborative, priority):
+    Condition: High-priority Enterprise task preempts Free task
+    Process: Scheduler → Node Agent → UDS → Worker sets preempt_flag
+             Worker checks flag at next attention layer boundary
+             Serialize intermediate state (activations + KV Cache) → CPU memory (~10-50ms)
+             Return CheckpointHandle to Scheduler
+             Release MIG slice
+    Recovery: New Worker loads CheckpointHandle, continues from checkpoint
 
-  Level-2（超时降级，30s 缓冲后）:
-    SIGTERM → Worker 保存当前输出（可能是部分结果）
-    释放切片，扣除实际用量配额
+  Level-2 (Timeout degradation, after 30s buffer):
+    SIGTERM → Worker saves current output (may be partial result)
+    Release slice, deduct actual usage quota
 
-  Level-3（硬 Kill 兜底，60s 硬截止）:
-    SIGKILL，全额扣配额，写入 overrun_history
-    Worker 从 Pool 中移除，重新 fork 补充
+  Level-3 (Hard Kill fallback, 60s hard cutoff):
+    SIGKILL, full quota deduction, write to overrun_history
+    Worker removed from Pool, refork to replenish
 
-Worker 崩溃恢复:
-  Watchdog 检测 Worker 心跳超时（5s）
-  自动 fork 新 Worker 补充 Pool
-  通知 Scheduler 该切片 30s 内不可用（等待 CUDA 初始化）
+Worker Crash Recovery:
+  Watchdog detects Worker heartbeat timeout (5s)
+  Automatically fork new Worker to replenish Pool
+  Notify Scheduler this slice unavailable for 30s (waiting for CUDA initialization)
 ```
 
-### 3.5 MIG Profile 自适应重配
+### 3.5 MIG Profile Adaptive Reconfiguration
 
 ```
-静态 Profile Affinity（默认，减少 GPU Reset）:
+Static Profile Affinity (default, reduces GPU Reset):
   H200: 6×3g.71gb + 1×7g.141gb
 
-动态重配触发条件（任一满足）:
-  · xlarge 等待队列深度 > 5 且 P95 等待时间 > 120s
-  · xlarge 切片利用率 < 15% 持续 15 分钟
-  · 时间窗口：00:00-06:00 UTC（流量低谷，允许重配）
+Dynamic Reconfiguration Trigger Conditions (any satisfied):
+  · xlarge wait queue depth > 5 AND P95 wait time > 120s
+  · xlarge slice utilization < 15% for continuous 15 minutes
+  · Time window: 00:00-06:00 UTC (traffic valley, allows reconfiguration)
 
-重配成本控制:
-  · GPU Reset 耗时 ~30s，此期间节点离线
-  · 同一小时内重配上限 2 次（etcd 分布式锁）
-  · 重配前先排空该节点队列（软停机 graceful drain）
+Reconfiguration Cost Control:
+  · GPU Reset takes ~30s, node offline during this period
+  · Maximum 2 reconfigurations per hour (etcd distributed lock)
+  · Drain node queue before reconfiguration (soft shutdown graceful drain)
 
-流量预测（简单版，足够实用）:
-  · 维护 24h × 7day 的 MIG 利用率矩阵（168个时间桶）
-  · 每 5 分钟更新当前桶的 EWMA
-  · 提前 15 分钟预测下一桶的需求，触发预先重配
+Traffic Prediction (simple version, sufficient for practical use):
+  · Maintain 24h × 7day MIG utilization matrix (168 time buckets)
+  · Update current bucket's EWMA every 5 minutes
+  · Predict next bucket's demand 15 minutes ahead, trigger预先 reconfiguration
 ```
 
-### 3.6 AoT 编译产物三级缓存
+### 3.6 AoT Compiled Artifact Three-Level Cache
 
 ```
 Cache Key:
   SHA256(model_id ‖ torch_version ‖ cuda_version ‖ "h200" ‖ quant_config)
 
-L1: Worker 进程内存（dlopen 后 .so 驻留）
-    命中率目标: 95%（同 Space 的重复请求）
-    容量: 无限制（受 Worker 进程内存上限约束）
-    命中延迟: ~0ms
+L1: Worker Process Memory (.so resident after dlopen)
+    Hit rate target: 95% (repeated requests from same Space)
+    Capacity: Unlimited (constrained by Worker process memory limit)
+    Hit latency: ~0ms
 
-L2: NVMe SSD（节点本地 /cache/aoti/）
-    命中率目标: 99%（同节点不同 Worker）
-    容量: 500GB per node（LRU 驱逐）
-    命中延迟: dlopen ~50ms
+L2: NVMe SSD (node local /cache/aoti/)
+    Hit rate target: 99% (different Workers on same node)
+    Capacity: 500GB per node (LRU eviction)
+    Hit latency: dlopen ~50ms
 
-L3: 对象存储（全集群共享，S3 兼容接口）
-    etcd 维护 cache_key → storage_path 索引
-    命中延迟: 下载 .so ~2-5s（vs 重编译 60-120s）
-    失效条件: torch/cuda 版本升级（key 变化，自动失效）
+L3: Object Storage (cluster-wide shared, S3 compatible interface)
+    etcd maintains cache_key → storage_path index
+    Hit latency: Download .so ~2-5s (vs recompilation 60-120s)
+    Invalidation condition: torch/cuda version upgrade (key changes, auto-invalid)
 
-预热策略:
-  Space 第一次收到请求时，异步触发 AoT 编译
-  编译期间：先用非编译路径服务（延迟较高但功能正确）
-  编译完成：后续请求全部走 L1 缓存
+Preload Strategy:
+  When Space receives first request, asynchronously trigger AoT compilation
+  During compilation: serve using non-compiled path (higher latency but functionally correct)
+  After compilation completes: all subsequent requests use L1 cache
 ```
 
 ---
 
-## Part 4：Cargo Workspace 最终结构
+## Part 4: Final Cargo Workspace Structure
 
 ```
 hf-spaces-scheduler/
-├── Cargo.toml                     # workspace，所有依赖版本统一管理
+├── Cargo.toml                     # workspace, all dependency versions unified
 │
 ├── crates/
-│   ├── api-gateway/               # Axum HTTP 入口
+│   ├── api-gateway/               # Axum HTTP entry point
 │   │   ├── src/
-│   │   │   ├── main.rs            # 服务器启动
-│   │   │   ├── auth.rs            # JWT 验证 + tier 识别
-│   │   │   ├── backpressure.rs    # 双指标背压控制器
+│   │   │   ├── main.rs            # Server startup
+│   │   │   ├── auth.rs            # JWT validation + tier recognition
+│   │   │   ├── backpressure.rs    # Dual-metric backpressure controller
 │   │   │   └── routes/            # /predict /logs /status /metrics
 │   │   └── Cargo.toml
 │   │
-│   ├── global-scheduler/          # 调度核心
+│   ├── global-scheduler/          # Scheduling core
 │   │   ├── src/
-│   │   │   ├── lib.rs             # GlobalScheduler 主结构
-│   │   │   ├── queue.rs           # 双队列（EDF + W2DG+）
-│   │   │   ├── quota.rs           # 双桶配额 + 退款
-│   │   │   └── state.rs           # etcd 持久化 + 心跳管理
+│   │   │   ├── lib.rs             # GlobalScheduler main structure
+│   │   │   ├── queue.rs           # Dual queue (EDF + W2DG+)
+│   │   │   ├── quota.rs           # Dual-bucket quota + refund
+│   │   │   └── state.rs           # etcd persistence + heartbeat management
 │   │   └── Cargo.toml
 │   │
-│   ├── gittins-engine/            # 核心算法库（独立 crate，可单元测试）
+│   ├── gittins-engine/            # Core algorithm library (independent crate, unit testable)
 │   │   ├── src/
 │   │   │   ├── lib.rs             # W2DGittinsEngine trait
-│   │   │   ├── prior.rs           # 自适应先验（4族 + CUSUM）
-│   │   │   ├── index.rs           # 2D-Gittins 离散桶计算
-│   │   │   ├── robust.rs          # Robust 修正 + overrun tracker
-│   │   │   ├── vft.rs             # VFT 公平性约束
-│   │   │   └── cache.rs           # Index 结果 LRU 缓存
+│   │   │   ├── prior.rs           # Adaptive prior (4 families + CUSUM)
+│   │   │   ├── index.rs           # 2D-Gittins discrete bucket computation
+│   │   │   ├── robust.rs          # Robust correction + overrun tracker
+│   │   │   ├── vft.rs             # VFT fairness constraint
+│   │   │   └── cache.rs           # Index result LRU cache
 │   │   └── Cargo.toml
 │   │
-│   ├── node-agent/                # 节点执行层
+│   ├── node-agent/                # Node execution layer
 │   │   ├── src/
-│   │   │   ├── main.rs            # Node Agent 启动 + 心跳
+│   │   │   ├── main.rs            # Node Agent startup + heartbeat
 │   │   │   ├── worker_pool.rs     # Pre-warmed Worker Pool
-│   │   │   ├── mig.rs             # MIG Profile Affinity + 动态重配
-│   │   │   ├── checkpoint.rs      # 软抢占 L1 Checkpoint
-│   │   │   └── aot_cache.rs       # AoT 编译三级缓存
+│   │   │   ├── mig.rs             # MIG Profile Affinity + dynamic reconfiguration
+│   │   │   ├── checkpoint.rs      # Soft preemption Level-1 Checkpoint
+│   │   │   └── aot_cache.rs       # AoT compiled three-level cache
 │   │   └── Cargo.toml
 │   │
 │   ├── runtime-bridge/            # Rust ↔ CUDA/C++ FFI
 │   │   ├── src/
 │   │   │   ├── cuda.rs            # cudaMemcpy / cudaIpcOpenMemHandle
-│   │   │   ├── nvml.rs            # GPU 指标采集
-│   │   │   └── io_uring.rs        # 异步磁盘读取（Cold page 换入）
-│   │   ├── build.rs               # bindgen 自动生成 FFI 绑定
+│   │   │   ├── nvml.rs            # GPU metric collection
+│   │   │   └── io_uring.rs        # Async disk read (Cold page swap-in)
+│   │   ├── build.rs               # bindgen auto-generates FFI bindings
 │   │   └── Cargo.toml
 │   │
-│   ├── proto-definitions/         # gRPC 接口
+│   ├── proto-definitions/         # gRPC interfaces
 │   │   ├── proto/
-│   │   │   ├── scheduler.proto    # 核心调度接口（已设计完毕）
-│   │   │   └── gittins.proto      # W2DG 状态 + CheckpointHandle
+│   │   │   ├── scheduler.proto    # Core scheduling interface (designed)
+│   │   │   └── gittins.proto      # W2DG state + CheckpointHandle
 │   │   └── Cargo.toml
 │   │
-│   └── shared-utils/              # 跨 crate 公共组件
+│   └── shared-utils/              # Cross-crate public components
 │       ├── src/
-│       │   ├── metrics.rs         # Prometheus 指标（含 Gittins 热路径）
+│       │   ├── metrics.rs         # Prometheus metrics (incl. Gittins hot path)
 │       │   ├── tracing.rs         # OpenTelemetry + Jaeger
-│       │   └── config.rs          # 配置加载（TOML + 环境变量覆盖）
+│       │   └── config.rs          # Configuration loading (TOML + env var override)
 │       └── Cargo.toml
 │
 └── docs/
-    ├── ALGORITHM.md               # W2DG+ 数学推导（本文档的算法部分）
-    ├── BENCHMARKS.md              # 与 MLFQ / SRPT / 2D-LAS 的对比
-    └── DEPLOYMENT.md              # OpenShift / RHEL DaemonSet 部署
+    ├── ALGORITHM.md               # W2DG+ mathematical derivation (algorithm part of this document)
+    ├── BENCHMARKS.md              # Comparison with MLFQ / SRPT / 2D-LAS
+    └── DEPLOYMENT.md              # OpenShift / RHEL DaemonSet deployment
 ```
 
 ---
 
-## Part 5：关键依赖与选型
+## Part 5: Key Dependencies and Selection
 
 ```toml
 # Cargo.toml (workspace)
 [workspace.dependencies]
-# 异步运行时
+# Async runtime
 tokio          = { version = "1.40", features = ["full"] }
 
 # HTTP / gRPC
@@ -524,196 +525,200 @@ tonic          = { version = "0.12" }
 prost          = { version = "0.13" }
 tower          = { version = "0.5", features = ["timeout", "limit"] }
 
-# 调度核心
-dashmap        = "6.1"              # 无锁并发 HashMap（NodeStatus Map）
-priority-queue = "2.1"              # 带优先级更新的堆（W2DG+ 队列）
+# Scheduling core
+dashmap        = "6.1"              # Lockless concurrent HashMap (NodeStatus Map)
+priority-queue = "2.1"              # Heap with priority update (W2DG+ queue)
 
-# 分布式协调
+# Distributed coordination
 etcd-client    = "0.14"
 
-# 持久化队列（背压 Throttle 路径）
+# Persistent queue (backpressure Throttle path)
 async-nats     = "0.37"
 
-# GPU 指标
+# GPU metrics
 nvml-wrapper   = "0.10"
 
-# 统计计算（Gittins 先验分布）
-statrs         = "0.17"            # 统计分布库（LogNormal, Weibull, Pareto）
+# Statistical computation (Gittins prior distribution)
+statrs         = "0.17"            # Statistical distribution library (LogNormal, Weibull, Pareto)
 
-# 序列化
+# Serialization
 serde          = { version = "1.0", features = ["derive"] }
 serde_json     = "1.0"
 
-# 可观测性
+# Observability
 opentelemetry        = "0.27"
 opentelemetry-jaeger = "0.22"
 prometheus           = { version = "0.13", features = ["process"] }
 tracing              = "0.1"
 tracing-opentelemetry = "0.28"
 
-# 错误处理
+# Error handling
 anyhow         = "1.0"
 thiserror      = "2.0"
 
-# 工具
+# Utilities
 uuid           = { version = "1.10", features = ["v4"] }
 async-trait    = "0.1"
 ```
 
 ---
 
-## Part 6：实现路线图（最终版，按价值优先排序）
+## Part 6: Implementation Roadmap (Final Version, Value-Priority Ordered)
 
 ```
-阶段 P0（2周）— 核心算法可运行
+Phase P0 (2 weeks) — Core Algorithm Runnable
 
   Week 1:
-    ☐ gittins-engine: prior.rs（LogNormal + CUSUM，其余分布族 P2 补充）
-    ☐ gittins-engine: index.rs（2D-Gittins 20桶离散近似）
-    ☐ gittins-engine: vft.rs（VFT 注册 + 公平性过滤）
-    ☐ 单元测试覆盖率 > 90%（算法正确性是基础）
+    ☐ gittins-engine: prior.rs (LogNormal + CUSUM, other families added in P2)
+    ☐ gittins-engine: index.rs (2D-Gittins 20-bucket discrete approximation)
+    ☐ gittins-engine: vft.rs (VFT registration + fairness filtering)
+    ☐ Unit test coverage > 90% (algorithm correctness is foundation)
 
   Week 2:
-    ☐ global-scheduler: W2DG+ 双队列（BinaryHeap<EDF> + BinaryHeap<W2DG+>）
-    ☐ global-scheduler: 双桶配额 + 精确退款
-    ☐ global-scheduler: etcd 心跳持久化
-    ☐ 集成测试: 验证 2D-Gittins 在多 MIG 切片下的调度决策正确性
+    ☐ global-scheduler: W2DG+ dual queue (BinaryHeap<EDF> + BinaryHeap<W2DG+>)
+    ☐ global-scheduler: Dual-bucket quota + precise refund
+    ☐ global-scheduler: etcd heartbeat persistence
+    ☐ Integration test: Verify 2D-Gittins scheduling decision correctness under multi-MIG slices
 
-阶段 P1（3周）— 节点执行层
+Phase P1 (3 weeks) — Node Execution Layer
 
   Week 3:
-    ☐ node-agent: Pre-warmed Worker Pool（fork + UDS 通信框架）
-    ☐ node-agent: MIG Profile Affinity（nvml-wrapper FFI）
-    ☐ runtime-bridge: nvml.rs（GPU 实时指标）
+    ☐ node-agent: Pre-warmed Worker Pool (fork + UDS communication framework)
+    ☐ node-agent: MIG Profile Affinity (nvml-wrapper FFI)
+    ☐ runtime-bridge: nvml.rs (GPU real-time metrics)
 
   Week 4:
-    ☐ runtime-bridge: cuda.rs（cudaIpcOpenMemHandle，结果零拷贝回传）
-    ☐ node-agent: AoT Cache L1/L2（dlopen + NVMe 存储）
-    ☐ api-gateway: JWT 验证 + 双指标背压
+    ☐ runtime-bridge: cuda.rs (cudaIpcOpenMemHandle, zero-copy result return)
+    ☐ node-agent: AoT Cache L1/L2 (dlopen + NVMe storage)
+    ☐ api-gateway: JWT validation + dual-metric backpressure
 
   Week 5:
-    ☐ 端到端压测: Worker Pool vs Fork-per-task 冷启动对比
-    ☐ api-gateway: WebSocket 日志流 + Prometheus 指标
-    ☐ proto-definitions: gittins.proto（CheckpointHandle 等新消息）
+    ☐ End-to-end stress test: Worker Pool vs Fork-per-task cold start comparison
+    ☐ api-gateway: WebSocket log stream + Prometheus metrics
+    ☐ proto-definitions: gittins.proto (CheckpointHandle and other new messages)
 
-阶段 P2（4周）— 生产质量
+Phase P2 (4 weeks) — Production Quality
 
   Week 6-7:
-    ☐ node-agent: checkpoint.rs（软抢占 Level-1，safe-point 检测）
-    ☐ gittins-engine: robust.rs（Robust 修正 + Overrun Tracker）
-    ☐ gittins-engine: 完整4族分布 + KS 检验（Weibull, Pareto, Mixture）
+    ☐ node-agent: checkpoint.rs (Soft preemption Level-1, safe-point detection)
+    ☐ gittins-engine: robust.rs (Robust correction + Overrun Tracker)
+    ☐ gittins-engine: Complete 4 distribution families + KS test (Weibull, Pareto, Mixture)
 
   Week 8-9:
-    ☐ node-agent: AoT Cache L3（etcd 索引 + S3 对象存储）
-    ☐ node-agent: MIG 动态重配 + 流量预测
-    ☐ 混沌工程测试: Worker 崩溃 / etcd 分区 / GPU Reset 场景
+    ☐ node-agent: AoT Cache L3 (etcd index + S3 object storage)
+    ☐ node-agent: MIG dynamic reconfiguration + traffic prediction
+    ☐ Chaos engineering tests: Worker crash / etcd partition / GPU Reset scenarios
 
-阶段 P3（持续）— 极致优化
+Phase P3 (Continuous) — Extreme Optimization
 
-  ☐ runtime-bridge: io_uring.rs（Cold page 异步换入）
-  ☐ RDMA 数据面（跨节点 Worker → Gateway 零拷贝）
-  ☐ 在线 A/B 测试框架（新调度策略灰度发布）
-  ☐ Wasm 调度插件（热插拔自定义调度算法）
+  ☐ runtime-bridge: io_uring.rs (Cold page async swap-in)
+  ☐ RDMA data plane (cross-node Worker → Gateway zero-copy)
+  ☐ Online A/B testing framework (new scheduling policy canary release)
+  ☐ Wasm scheduling plugin (hot-swappable custom scheduling algorithms)
 ```
 
 ---
 
-## Part 7：可观测性设计（终版）
+## Part 7: Observability Design (Final Version)
 
 ```
-三类关键指标（Prometheus）:
+Three Key Metric Categories (Prometheus):
 
-  1. 调度性能
-     zerogpu_task_wait_seconds{tier,size}    # 每类任务的等待时间分位数
-     zerogpu_gittins_index{space_id}         # Gittins Index 实时值（调试用）
-     zerogpu_priority_score{job_id}          # Final Priority 分布
-     zerogpu_vft_slack_ratio                 # VFT 候选集覆盖率（公平性健康度）
+  1. Scheduling Performance
+     zerogpu_task_wait_seconds{tier,size}    # Wait time percentiles per task type
+     zerogpu_gittins_index{space_id}         # Gittins Index real-time value (for debugging)
+     zerogpu_priority_score{job_id}          # Final Priority distribution
+     zerogpu_vft_slack_ratio                 # VFT candidate set coverage (fairness health)
 
-  2. 资源状态
-     zerogpu_mig_utilization{profile,node}   # MIG 切片利用率
-     zerogpu_queue_depth{tier}               # 分 tier 的队列深度
-     zerogpu_backpressure_level              # 背压等级（0/1/2/3）
-     zerogpu_worker_pool_health{node}        # Worker Pool 健康度
+  2. Resource Status
+     zerogpu_mig_utilization{profile,node}   # MIG slice utilization
+     zerogpu_queue_depth{tier}               # Queue depth by tier
+     zerogpu_backpressure_level              # Backpressure level (0/1/2/3)
+     zerogpu_worker_pool_health{node}        # Worker Pool health
 
-  3. 配额与公平性
-     zerogpu_quota_remaining_ratio{user}     # 用户剩余配额比例
-     zerogpu_overrun_rate{space_id}          # 超时率（触发 Robust 修正的依据）
-     zerogpu_prior_mode{space_id}            # 当前使用的分布族（lognormal/weibull等）
-     zerogpu_las_degraded{space_id}          # 是否处于 LAS 降级模式
+  3. Quota and Fairness
+     zerogpu_quota_remaining_ratio{user}     # User remaining quota ratio
+     zerogpu_overrun_rate{space_id}          # Overrun rate (basis for triggering Robust correction)
+     zerogpu_prior_mode{space_id}            # Current distribution family (lognormal/weibull etc.)
+     zerogpu_las_degraded{space_id}          # Whether in LAS degradation mode
 
-分布式追踪（OpenTelemetry → Jaeger）:
-  trace_id 贯穿: Gateway → Scheduler → Node Agent → Worker
-  关键 span:
-    "quota.check"         # 配额预检耗时
-    "gittins.compute"     # Index 计算耗时（目标 < 2μs）
-    "mig.acquire"         # MIG 切片获取耗时
-    "worker.dispatch"     # UDS 任务分发耗时
-    "inference.execute"   # 推理执行耗时
-    "checkpoint.save"     # 软抢占 checkpoint 耗时（若触发）
+Distributed Tracing (OpenTelemetry → Jaeger):
+  trace_id throughout: Gateway → Scheduler → Node Agent → Worker
+  Key spans:
+    "quota.check"         # Quota pre-check duration
+    "gittins.compute"     # Index computation duration (target < 2μs)
+    "mig.acquire"         # MIG slice acquisition duration
+    "worker.dispatch"     # UDS task dispatch duration
+    "inference.execute"   # Inference execution duration
+    "checkpoint.save"     # Soft preemption checkpoint duration (if triggered)
 ```
 
 ---
 
-## Part 8：与全球方案的最终定位
+## Part 8: Final Positioning with Global Solutions
 
 ```
-理论最优层（未被任何工程系统完整实现）
-├── 完整多服务器 Gittins（M/G/k 下 W2DG 的联合最优性，开放问题）
-└── Robust + 多目标的联合理论保证（开放问题）
+Theoretical Optimal Layer (not fully implemented by any engineering system)
+├── Complete multi-server Gittins (joint optimality of W2DG under M/G/k, open problem)
+└── Joint theoretical guarantees of Robust + multi-objective (open problem)
                         ↑
-                  本方案触及此边界
+                  This solution reaches this boundary
                         ↓
 ▶  v4.0  W2DG+  ◀
-   ├── 理论: 2D-Gittins（Tiresias NSDI 2019，已证明 M/G/k 实验最优）
-   ├── 理论: Robust Gittins（SIGMETRICS 2025，已证明鲁棒性）
-   ├── 理论: VFT 公平性（Justitia 2025，有有限上界证明）
-   ├── 工程: Pre-warmed Worker Pool（彻底消除冷启动）
-   ├── 工程: AoT 三级缓存（跨请求编译复用）
-   ├── 工程: 软抢占 Checkpoint（非 kill 的可恢复中断）
-   └── 工程: 自适应 MIG Profile（流量预测驱动）
+   ├── Theory: 2D-Gittins (Tiresias NSDI 2019, proven M/G/k experimental optimal)
+   ├── Theory: Robust Gittins (SIGMETRICS 2025, proven robustness)
+   ├── Theory: VFT fairness (Justitia 2025, has finite upper bound proof)
+   ├── Engineering: Pre-warmed Worker Pool (completely eliminates cold start)
+   ├── Engineering: AoT three-level cache (cross-request compilation reuse)
+   ├── Engineering: Soft preemption Checkpoint (recoverable interruption, not kill)
+   └── Engineering: Adaptive MIG Profile (traffic prediction driven)
 
-同层级工程系统（开源，但场景不同）:
-├── Tiresias（训练场景，2D-Gittins 已工程化，本方案直接采用其算法）
-├── Llumnix（常驻推理，KV cache 迁移，非 ZeroGPU 场景）
-└── SageSched（Gittins + 语义预测器，常驻推理，非 ZeroGPU 场景）
+Same-level engineering systems (open source, but different scenarios):
+├── Tiresias (training scenario, 2D-Gittins engineered, this solution directly adopts its algorithm)
+├── Llumnix (resident inference, KV cache migration, not ZeroGPU scenario)
+└── SageSched (Gittins + semantic predictor, resident inference, not ZeroGPU scenario)
 
-无法与本方案直接比较（场景不同）:
-├── FastServe（token 级 KV cache 调度）
-├── TRAIL（层间 probing，常驻进程）
-└── ARES（Decode 阶段重调度，PD 分离架构）
+Cannot be directly compared with this solution (different scenarios):
+├── FastServe (token-level KV cache scheduling)
+├── TRAIL (inter-layer probing, resident processes)
+└── ARES (Decode phase rescheduling, PD separation architecture)
 ```
 
 ---
 
-## 附录：设计决策记录（ADR，终版）
+## Appendix: Architecture Decision Records (ADR, Final Version)
 
-### ADR-001  为什么从 1D 升级为 2D Gittins
+### ADR-001  Why Upgrade from 1D to 2D Gittins
 
-ZeroGPU 有 large（1× 资源）和 xlarge（2× 资源）两种任务。
-1D Gittins 对两者一视同仁，导致同等时间下 xlarge 任务的 Gittins Index 与
-large 任务相同，但 xlarge 实际消耗了 2 倍的集群资源。
-2D-Gittins 将 attained_service 定义为 gpu_weight × elapsed，
-xlarge 任务以 2 倍速度"老化"，自动获得应有的劣势，与配额消耗模型一致。
+ZeroGPU has two task types: large (1× resource) and xlarge (2× resources).
+1D Gittins treats both equally, resulting in xlarge tasks having the same Gittins Index as
+large tasks under equal time, but xlarge actually consumes 2× cluster resources.
+2D-Gittins defines attained_service as gpu_weight × elapsed,
+xlarge tasks "age" at 2× speed, automatically gaining deserved disadvantage, consistent with quota consumption model.
 
-### ADR-002  为什么 B=20 桶而不是更多
+### ADR-002  Why B=20 Buckets Instead of More
 
-Tiresias 和 SageSched 独立实验均确认 B=20 是精度（5% 误差）与计算开销（~1μs）
-的最优平衡点。B=50 时误差降至 2%，但计算时间增加 5×，在高并发调度循环中
-会成为瓶颈（调度循环目标 < 5ms，队列 1000 个任务时每个任务 < 5μs）。
+Both Tiresias and SageSched independent experiments confirm B=20 is the optimal balance
+between accuracy (5% error) and computational overhead (~1μs).
+When B=50 error drops to 2%, but computation time increases 5×, becoming a bottleneck
+in high-concurrency scheduling loops (scheduling loop target < 5ms, each task < 5μs with 1000 tasks in queue).
 
-### ADR-003  为什么保留 LAS 降级路径
+### ADR-003  Why Retain LAS Degradation Path
 
-当 CUSUM 检测到 Space 的执行时长发生突变（如作者更新了模型）时，
-先验分布暂时不可信。此时盲目使用失效的 Gittins Index 比直接用 LAS 更差。
-LAS（Least Attained Service）是 Gittins 的无信息退化版，
-在分布未知时有理论保证（M/G/1 下最优均值慢降），是自然的 fallback。
+When CUSUM detects sudden changes in Space execution duration (e.g., author updates model),
+the prior distribution becomes temporarily untrustworthy. Blindly using invalid Gittins Index
+is worse than directly using LAS.
+LAS (Least Attained Service) is Gittins' uninformative degenerate version,
+has theoretical guarantees when distribution is unknown (optimal mean slow descent under M/G/1),
+it's a natural fallback.
 
-### ADR-004  为什么软抢占只做 Level-1，不做 token 级抢占
+### ADR-004  Why Soft Preemption Only Does Level-1, Not Token-Level Preemption
 
-Token 级抢占（Llumnix 的方式）需要序列化 KV cache，
-对 70B 模型约 2-8GB/层，代价极高。
-ZeroGPU 的 fork-per-task 模型中，每个任务是独立进程，
-Level-1 的 attention layer 级 checkpoint 只需要保存当前层的激活值（
-通常 < 100MB），10-50ms 内完成，代价可接受。
-更细粒度的抢占在 ZeroGPU 的 task-level 模型中收益递减，不值得引入复杂度。
+Token-level preemption (Llumnix's approach) requires serializing KV cache,
+approximately 2-8GB per layer for 70B models, extremely costly.
+In ZeroGPU's fork-per-task model, each task is an independent process,
+Level-1 attention layer checkpoint only needs to save current layer's activations
+(typically < 100MB), completed within 10-50ms, cost is acceptable.
+Finer-grained preemption has diminishing returns in ZeroGPU's task-level model,
+not worth introducing the complexity.
 ```

@@ -34,7 +34,10 @@ async fn metrics<C: Clock + Send + Sync + 'static>(
     let (level, reason) = state.scheduler.admission_state().await;
     let (free_admission, pro_admission, enterprise_admission) =
         state.scheduler.tier_admission_labels().await;
-    let body = format!(
+    let load = state.scheduler.cluster_load().await;
+
+    // Base metrics (hand-formatted for stable output in tests)
+    let mut body = format!(
         concat!(
             "# TYPE zerotgpu_scheduler_backpressure_level gauge\n",
             "zerotgpu_scheduler_backpressure_level{{level=\"{}\"}} 1\n",
@@ -73,7 +76,7 @@ async fn metrics<C: Clock + Send + Sync + 'static>(
         dispatches.normal_dispatches,
         dispatches.degraded_dispatches,
         dispatches.fallback_dispatches,
-        state.scheduler.cluster_load().await,
+        load,
         stats.total,
         capacity.free_large_capacity,
         capacity.free_xlarge_capacity,
@@ -83,6 +86,10 @@ async fn metrics<C: Clock + Send + Sync + 'static>(
         stats.pro,
         stats.enterprise,
     );
+
+    // Append Prometheus registry output (Gittins engine metrics)
+    body.push_str(&state.scheduler.metrics_render());
+
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], body)
 }
 

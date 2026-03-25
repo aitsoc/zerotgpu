@@ -1,0 +1,220 @@
+# Default values for zerotgpu
+# This is a YAML-formatted file.
+# Declare variables to be passed into your templates.
+
+global:
+  imageRegistry: ""
+  imagePullSecrets: []
+  storageClass: ""
+
+# API Gateway configuration
+gateway:
+  enabled: true
+  replicaCount: 3
+  image:
+    repository: zerotgpu/gateway
+    pullPolicy: IfNotPresent
+    tag: "latest"
+  service:
+    type: LoadBalancer
+    port: 8080
+    annotations: {}
+  resources:
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+    requests:
+      cpu: 500m
+      memory: 512Mi
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Global Scheduler configuration
+scheduler:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: zerotgpu/scheduler
+    pullPolicy: IfNotPresent
+    tag: "latest"
+  service:
+    type: ClusterIP
+    port: 50051
+  config:
+    schedulerLoopMs: 100
+    hardDeadlineSecs: 300
+    p95HintSecs: 60.0
+    admission:
+      queueDepthSoftLimit: 100
+      queueDepthHardLimit: 500
+  resources:
+    limits:
+      cpu: 4000m
+      memory: 4Gi
+    requests:
+      cpu: 1000m
+      memory: 1Gi
+  leaderElection:
+    enabled: true
+    leaseDuration: 15s
+    renewDeadline: 10s
+    retryPeriod: 2s
+  nodeSelector: {}
+  tolerations: []
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchExpressions:
+                - key: app.kubernetes.io/name
+                  operator: In
+                  values:
+                    - scheduler
+            topologyKey: kubernetes.io/hostname
+
+# Node Agent configuration
+nodeAgent:
+  enabled: true
+  image:
+    repository: zerotgpu/node-agent
+    pullPolicy: IfNotPresent
+    tag: "latest"
+  service:
+    type: ClusterIP
+    port: 50052
+  config:
+    workerPoolSize: 6
+    heartbeatIntervalSecs: 10
+    aotCacheRoot: /var/lib/zerotgpu/aot-cache
+    aotCacheMaxBytes: 536870912000  # 500GB
+  resources:
+    limits:
+      cpu: 8000m
+      memory: 16Gi
+      nvidia.com/gpu: 1
+    requests:
+      cpu: 2000m
+      memory: 4Gi
+      nvidia.com/gpu: 1
+  nodeSelector:
+    nvidia.com/gpu.present: "true"
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  affinity: {}
+  hostNetwork: false
+  privileged: true
+  volumes:
+    - name: aot-cache
+      hostPath:
+        path: /var/lib/zerotgpu/aot-cache
+        type: DirectoryOrCreate
+    - name: dev
+      hostPath:
+        path: /dev
+        type: Directory
+
+# etcd configuration
+etcd:
+  enabled: true
+  replicaCount: 3
+  image:
+    repository: quay.io/coreos/etcd
+    pullPolicy: IfNotPresent
+    tag: "v3.5.9"
+  service:
+    type: ClusterIP
+    clientPort: 2379
+    peerPort: 2380
+  persistence:
+    enabled: true
+    storageClass: ""
+    size: 10Gi
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+    requests:
+      cpu: 200m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - etcd
+          topologyKey: kubernetes.io/hostname
+
+# Prometheus configuration
+prometheus:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+  rules:
+    enabled: true
+
+# Grafana configuration
+grafana:
+  enabled: true
+  dashboards:
+    enabled: true
+
+# S3 configuration for L3 cache
+s3:
+  enabled: false
+  bucket: "zerotgpu-cache"
+  prefix: "aot/"
+  region: "us-west-2"
+  endpoint: ""  # Leave empty for AWS S3, set for MinIO or other S3-compatible storage
+  accessKeyId: ""
+  secretAccessKey: ""
+  existingSecret: ""  # Use existing secret instead of creating new one
+
+# RBAC configuration
+rbac:
+  create: true
+
+# Service Account configuration
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# Pod Security Policy
+podSecurityPolicy:
+  enabled: false
+
+# Network Policy
+networkPolicy:
+  enabled: false
+
+# Ingress configuration
+ingress:
+  enabled: false
+  className: "nginx"
+  annotations: {}
+    # cert-manager.io/cluster-issuer: "letsencrypt-prod"
+  hosts:
+    - host: zerotgpu.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: zerotgpu-tls
+  #    hosts:
+  #      - zerotgpu.example.com

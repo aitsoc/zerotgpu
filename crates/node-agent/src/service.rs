@@ -41,7 +41,7 @@ impl NodeExecution for NodeExecutionService {
         request: Request<ExecuteTaskRequest>,
     ) -> Result<Response<ExecuteTaskResponse>, Status> {
         let req = request.into_inner();
-        let worker = {
+        let token = {
             let mut pool = self.pool.lock().await;
             pool.dispatch_execute(&req.slice_id, &req.job_id, req.timeout_secs)
         }
@@ -49,8 +49,10 @@ impl NodeExecution for NodeExecutionService {
 
         let scheduler_endpoint = self.scheduler_endpoint.clone();
         let pool = self.pool.clone();
-        let slice_id = worker.slice_id.clone();
-        let worker_slice = worker.slice_id.clone();
+        let worker_id = token.worker_id;
+        let slice_id = token.slice_id.clone();
+        let socket_path = token.socket_path.clone();
+        let worker_slice = token.slice_id.clone();
         let node_id = req.node_id.clone();
         let job_id = req.job_id.clone();
         let fail_all = self.fail_all;
@@ -66,11 +68,11 @@ impl NodeExecution for NodeExecutionService {
             &scheduler_endpoint,
             &job_id,
             "worker_started",
-            &format!("worker {} accepted {}", worker.worker_id, worker.slice_id),
+            &format!("worker {worker_id} accepted {slice_id}"),
         )
         .await;
         let uds_response = execute_via_uds(
-            worker.socket_path.as_str(),
+            &socket_path,
             &WorkerExecuteRequest {
                 job_id: job_id.clone(),
                 node_id: node_id.clone(),
@@ -133,13 +135,13 @@ impl NodeExecution for NodeExecutionService {
                 .await;
                 let _ = report_completion(&scheduler_endpoint, &job_id, 1.0).await;
             }
-            pool.lock().await.release(&slice_id);
+            pool.lock().await.release(token);
         });
 
         Ok(Response::new(ExecuteTaskResponse {
             accepted: true,
-            worker_id: worker.worker_id.to_string(),
-            slice_id: worker.slice_id,
+            worker_id: worker_id.to_string(),
+            slice_id,
         }))
     }
 }

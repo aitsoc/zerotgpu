@@ -6,15 +6,26 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-channel.workspace = true
 axum.workspace = true
 proto-definitions = { path = "../proto-definitions" }
 runtime-bridge = { path = "../runtime-bridge" }
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 shared-utils = { path = "../shared-utils" }
 tokio.workspace = true
 tonic.workspace = true
 tracing.workspace = true
+aws-sdk-s3 = { version = "1.0", optional = true }
+aws-config = { version = "1.0", optional = true }
+regex.workspace = true
+
+[features]
+s3 = ["aws-sdk-s3", "aws-config"]
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.27", features = ["signal", "process"] }
 
 [dev-dependencies]
 tower.workspace = true
