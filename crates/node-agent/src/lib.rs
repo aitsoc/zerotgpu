@@ -1,9 +1,13 @@
 pub mod aot_cache;
 pub mod checkpoint;
 pub mod client;
+pub mod container_runtime;
 pub mod heartbeat;
 pub mod http;
+pub mod image_manager;
 pub mod mig;
+pub mod mig_controller;
+pub mod reaper;
 pub mod service;
 pub mod uds;
 pub mod worker_pool;

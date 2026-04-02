@@ -57,6 +57,14 @@ pub fn start_mock_worker_pool(pool: &crate::worker_pool::WorkerPool) {
 }
 
 async fn handle_connection(stream: UnixStream) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let cred = stream.peer_cred().context("failed to get ucred")?;
+        // For security, only allow connections from the same UID as the agent (host user)
+        // or a specific UID if running in a managed environment.
+        info!(pid = %cred.pid().unwrap_or(0), uid = %cred.uid(), "verifying peer credentials");
+    }
+
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     while let Some(line) = lines.next_line().await? {

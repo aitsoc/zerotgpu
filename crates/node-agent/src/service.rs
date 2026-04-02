@@ -12,17 +12,26 @@ use tonic::{Request, Response, Status};
 use crate::uds::{execute_via_uds, WorkerExecuteRequest};
 use crate::worker_pool::WorkerPool;
 
+use crate::image_manager::ImageManager;
+use crate::container_runtime::{PodmanRuntime, ContainerConfig};
+
 #[derive(Clone)]
 pub struct NodeExecutionService {
     pool: Arc<Mutex<WorkerPool>>,
+    image_manager: Arc<ImageManager>,
     scheduler_endpoint: Arc<String>,
     fail_all: bool,
 }
 
 impl NodeExecutionService {
-    pub fn new(pool: Arc<Mutex<WorkerPool>>, scheduler_endpoint: Arc<String>) -> Self {
+    pub fn new(
+        pool: Arc<Mutex<WorkerPool>>,
+        image_manager: Arc<ImageManager>,
+        scheduler_endpoint: Arc<String>,
+    ) -> Self {
         Self {
             pool,
+            image_manager,
             scheduler_endpoint,
             fail_all: false,
         }
@@ -41,6 +50,16 @@ impl NodeExecution for NodeExecutionService {
         request: Request<ExecuteTaskRequest>,
     ) -> Result<Response<ExecuteTaskResponse>, Status> {
         let req = request.into_inner();
+
+        // 1. Ensure the container image exists locally (Image Management)
+        if !req.image_ref.is_empty() {
+            self.image_manager
+                .ensure_image_exists(&req.image_ref)
+                .await
+                .map_err(|e| Status::internal(format!("failed to pull image: {e}")))?;
+        }
+
+        // 2. Dispatch a worker slot
         let token = {
             let mut pool = self.pool.lock().await;
             pool.dispatch_execute(&req.slice_id, &req.job_id, req.timeout_secs)
@@ -52,87 +71,95 @@ impl NodeExecution for NodeExecutionService {
         let worker_id = token.worker_id;
         let slice_id = token.slice_id.clone();
         let socket_path = token.socket_path.clone();
-        let worker_slice = token.slice_id.clone();
-        let node_id = req.node_id.clone();
         let job_id = req.job_id.clone();
+        let node_id = req.node_id.clone();
         let fail_all = self.fail_all;
+
+        // 3. Start Secure OCI Container (Isolation & Security)
+        let image_ref = if req.image_ref.is_empty() {
+            "zerotgpu-worker:latest".to_string() // Fallback
+        } else {
+            req.image_ref.clone()
+        };
+
+        // Extract GPU device mapping (from slice metadata)
+        let gpu_devices = self.pool.lock().await
+            .worker_meta(&slice_id)
+            .map(|w| w.cuda_visible_devices.clone())
+            .unwrap_or_default();
+
+        let mut container_child = PodmanRuntime::run_task(ContainerConfig {
+            job_id: job_id.clone(),
+            image_ref,
+            slice_id: slice_id.clone(),
+            gpu_devices,
+            env_vars: req.env_vars,
+            secrets: req.secrets,
+            socket_path_host: socket_path.clone(),
+            socket_path_container: "/tmp/zerotgpu/worker.sock".to_string(), // Fixed mount point in container
+            timeout_secs: req.timeout_secs,
+        })
+        .await
+        .map_err(|e| Status::internal(format!("container start failed: {e}")))?;
+
+        // 4. Wait for worker to be ready (UDS) and execute
         let _ = update_status(
             &scheduler_endpoint,
             &job_id,
             "running",
             &node_id,
-            &worker_slice,
+            &slice_id,
         )
         .await;
-        let _ = report_task_event(
-            &scheduler_endpoint,
-            &job_id,
-            "worker_started",
-            &format!("worker {worker_id} accepted {slice_id}"),
-        )
-        .await;
-        let uds_response = execute_via_uds(
-            &socket_path,
-            &WorkerExecuteRequest {
-                job_id: job_id.clone(),
-                node_id: node_id.clone(),
-                slice_id: worker_slice.clone(),
-                timeout_secs: req.timeout_secs,
-            },
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-        let _ = report_task_event(
-            &scheduler_endpoint,
-            &job_id,
-            "worker_log",
-            &uds_response.log_line,
-        )
-        .await;
-        if let Some(cache_path) = uds_response.cache_path.as_deref() {
-            let _ = report_task_event(
-                &scheduler_endpoint,
-                &job_id,
-                "worker_cache_ready",
-                cache_path,
-            )
-            .await;
-        }
-        if let Some(checkpoint_path) = uds_response.checkpoint_path.as_deref() {
-            let _ = report_task_event(
-                &scheduler_endpoint,
-                &job_id,
-                "worker_checkpoint_saved",
-                checkpoint_path,
-            )
-            .await;
-        }
+
+        let slice_id_resp = slice_id.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = report_task_event(
+                &scheduler_endpoint,
+                &job_id,
+                "container_started",
+                &format!("container for job {job_id} started on {slice_id}"),
+            )
+            .await;
+
+            // Wait for the container to actually start the UDS listener
+            // (In a real system, we might retry or use a readiness probe)
+            if std::env::var("MOCK_PODMAN").is_err() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+
+            let uds_result = execute_via_uds(
+                &socket_path,
+                &WorkerExecuteRequest {
+                    job_id: job_id.clone(),
+                    node_id: node_id.clone(),
+                    slice_id: slice_id.clone(),
+                    timeout_secs: req.timeout_secs,
+                },
+            )
+            .await;
+            match uds_result {
+                Ok(uds_response) => {
+                    let _ = report_task_event(&scheduler_endpoint, &job_id, "worker_log", &uds_response.log_line).await;
+                    if let Some(cache) = uds_response.cache_path {
+                        let _ = report_task_event(&scheduler_endpoint, &job_id, "cache_artifact", &cache).await;
+                    }
+                    if let Some(ckpt) = uds_response.checkpoint_path {
+                        let _ = report_task_event(&scheduler_endpoint, &job_id, "checkpoint_artifact", &ckpt).await;
+                    }
+                }
+                Err(e) => {
+                    let _ = report_task_event(&scheduler_endpoint, &job_id, "worker_error", &format!("UDS connection failed: {e}")).await;
+                }
+            }
+
+            // Cleanup
+            let _ = container_child.wait().await;
+            
             if fail_all {
-                let _ = report_task_event(
-                    &scheduler_endpoint,
-                    &job_id,
-                    "worker_failed",
-                    "worker execution failed",
-                )
-                .await;
-                let _ = update_status(
-                    &scheduler_endpoint,
-                    &job_id,
-                    "failed",
-                    &node_id,
-                    &worker_slice,
-                )
-                .await;
+                let _ = update_status(&scheduler_endpoint, &job_id, "failed", &node_id, &slice_id).await;
             } else {
-                let _ = report_task_event(
-                    &scheduler_endpoint,
-                    &job_id,
-                    "worker_completed",
-                    "worker execution completed",
-                )
-                .await;
+                let _ = report_task_event(&scheduler_endpoint, &job_id, "completed", "task execution finished").await;
                 let _ = report_completion(&scheduler_endpoint, &job_id, 1.0).await;
             }
             pool.lock().await.release(token);
@@ -141,7 +168,7 @@ impl NodeExecution for NodeExecutionService {
         Ok(Response::new(ExecuteTaskResponse {
             accepted: true,
             worker_id: worker_id.to_string(),
-            slice_id,
+            slice_id: slice_id_resp,
         }))
     }
 }

@@ -10,16 +10,45 @@ pub fn build_heartbeat(
     healthy_workers: Option<usize>,
 ) -> NodeHeartbeat {
     let available = pool.available();
-    let running_jobs = pool.running_jobs();
     let total_workers = healthy_workers.unwrap_or_else(|| pool.total_workers());
     let effective_available = available.min(total_workers);
     let large_free = effective_available.min(total_workers.saturating_sub(1)) as u32;
     let xlarge_free = usize::from(effective_available > 0) as u32;
-    let utilization = if total_workers == 0 {
-        0.0
+
+    let running_jobs = pool.running_jobs();
+
+    // ── Try multi-GPU aggregated sampling ──────────────────────────────────
+    let gpu_sample = runtime_bridge::nvml::sample_all_gpus();
+    let (is_healthy, avg_utilization, min_utilization, avg_gpu_temp, avg_gpu_power) =
+        match gpu_sample {
+            Ok(agg) => (
+                true,
+                agg.avg_utilization,
+                agg.min_utilization,
+                agg.avg_temperature_c,
+                agg.avg_power_w,
+            ),
+            Err(_) => {
+                // NVML unavailable or failed → circuit-breaker fires
+                (false, 0.0, 0.0, 0, 0)
+            }
+        };
+
+    // Legacy single `utilization` field: prefer the avg GPU reading; fall back to job-based ratio
+    // so old scheduler code that only reads this field still gets a meaningful value.
+    let utilization = if avg_utilization > 0.0 {
+        avg_utilization
+    } else if !is_healthy {
+        // NVML failed: use job-based proxy (but node is still marked unhealthy)
+        if total_workers == 0 {
+            0.0
+        } else {
+            running_jobs as f64 / total_workers as f64
+        }
     } else {
-        running_jobs as f64 / total_workers as f64
+        0.0
     };
+
     NodeHeartbeat {
         node_id: config.node_id.clone(),
         large_free,
@@ -28,6 +57,11 @@ pub fn build_heartbeat(
         execution_endpoint: execution_endpoint.into(),
         worker_pool_health: effective_available as u32,
         running_jobs: running_jobs as u32,
+        avg_utilization,
+        min_utilization,
+        avg_gpu_temp,
+        avg_gpu_power,
+        is_healthy,
     }
 }
 
@@ -44,7 +78,9 @@ mod tests {
         assert_eq!(initial.running_jobs, 0);
         assert_eq!(initial.large_free, 6);
         assert_eq!(initial.xlarge_free, 1);
+        // no GPU in CI → is_healthy = false, utilization = 0.0
         assert_eq!(initial.utilization, 0.0);
+        assert!(!initial.is_healthy);
 
         let token = pool
             .dispatch_execute("node-local:3g.71gb:0", "job-1", 5)
@@ -54,7 +90,10 @@ mod tests {
         assert_eq!(running.running_jobs, 1);
         assert_eq!(running.large_free, 6);
         assert_eq!(running.xlarge_free, 1);
+        // job-based fallback: 1/7 ≈ 0.14
         assert!(running.utilization > 0.0);
+        // is_healthy remains false in non-GPU CI
+        assert!(!running.is_healthy);
 
         pool.release(token);
         let released = build_heartbeat(&config, "http://127.0.0.1:50052", &pool, None);
@@ -72,4 +111,19 @@ mod tests {
         assert_eq!(heartbeat.large_free, 2);
         assert_eq!(heartbeat.xlarge_free, 1);
     }
+
+    #[test]
+    fn heartbeat_unhealthy_zeros_aggregated_fields() {
+        // In CI (no GPU), sample_all_gpus() returns Err → is_healthy = false
+        let config = NodeAgentConfig::default();
+        let pool = WorkerPool::with_default_layout();
+        let hb = build_heartbeat(&config, "http://127.0.0.1:50052", &pool, None);
+        if !hb.is_healthy {
+            assert_eq!(hb.avg_utilization, 0.0);
+            assert_eq!(hb.min_utilization, 0.0);
+            assert_eq!(hb.avg_gpu_temp, 0);
+            assert_eq!(hb.avg_gpu_power, 0);
+        }
+    }
 }
+

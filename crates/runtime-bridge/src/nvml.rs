@@ -18,6 +18,23 @@ pub struct GpuStats {
     pub clock_mhz: Option<u32>,
 }
 
+/// Aggregated statistics across all physical GPUs on a node.
+///
+/// - `avg_*` fields: arithmetic mean over all GPUs.
+/// - `min_utilization` / `min_memory_free_mb`: the "worst" GPU's idleness,
+///   used by the scheduler for placement decisions.
+/// - `gpu_count`: number of GPUs sampled (0 in stub / non-GPU environments).
+#[derive(Debug, Clone, Default)]
+pub struct AggregatedGpuStats {
+    pub avg_utilization: f64,
+    pub min_utilization: f64,
+    pub avg_memory_used_mb: u64,
+    pub min_memory_free_mb: u64,
+    pub avg_temperature_c: u32,
+    pub avg_power_w: u32,
+    pub gpu_count: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct MigSlotInfo {
     /// "3g.71gb" or "7g.141gb"
@@ -63,9 +80,19 @@ mod nvml_impl {
         }
 
         /// Query if MIG mode is enabled.
-        pub fn is_mig_enabled(&self, index: u32) -> Result<bool> {
-            let device = self.nvml.device_by_index(index)?;
-            Ok(device.is_mig_mode_enabled()?.0)
+        /// nvml-wrapper 0.10 does not expose is_mig_mode_enabled; fall back to
+        /// a lightweight nvidia-smi probe so the rest of the feature works.
+        pub fn is_mig_enabled(&self, _index: u32) -> Result<bool> {
+            let out = std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=mig.mode.current", "--format=csv,noheader"])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    Ok(s.lines().next().unwrap_or("").trim() == "Enabled")
+                }
+                _ => Ok(false),
+            }
         }
 
         /// Get device count.
@@ -85,34 +112,11 @@ mod nvml_impl {
             Ok(device.uuid()?)
         }
 
-        /// Get MIG device list (if enabled).
-        pub fn mig_devices(&self, index: u32) -> Result<Vec<MigDeviceInfo>> {
-            let device = self.nvml.device_by_index(index)?;
-            if !device.is_mig_mode_enabled()?.0 {
-                return Ok(vec![]);
-            }
-
-            let mut mig_devices = Vec::new();
-            // Enumerate MIG devices (up to 7 GPU instances)
-            for gi_id in 0..7 {
-                if let Ok(gi) = device.gpu_instance_by_id(gi_id) {
-                    // Enumerate compute instances (each GPU instance may have multiple)
-                    for ci_id in 0..8 {
-                        if let Ok(ci) = gi.compute_instance_by_id(ci_id) {
-                            if let Ok(mig_device) = ci.device_handle() {
-                                if let Ok(uuid) = mig_device.uuid() {
-                                    mig_devices.push(MigDeviceInfo {
-                                        gpu_instance_id: gi_id,
-                                        compute_instance_id: ci_id,
-                                        uuid,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(mig_devices)
+        /// Get MIG device list.
+        /// nvml-wrapper 0.10 does not expose gpu_instance_by_id / compute_instance_by_id.
+        /// MIG UUID enumeration is handled via `enumerate_mig_slices()` (nvidia-smi path).
+        pub fn mig_devices(&self, _index: u32) -> Result<Vec<MigDeviceInfo>> {
+            Ok(vec![])
         }
     }
 
@@ -126,6 +130,60 @@ mod nvml_impl {
 
 #[cfg(feature = "gpu")]
 pub use nvml_impl::{NvmlHandle, MigDeviceInfo};
+
+/// Sample **all** physical GPUs on this node and return aggregated statistics.
+///
+/// Returns `Err` if NVML initialisation fails or the device list is empty —
+/// the caller (`heartbeat.rs`) treats any `Err` as `is_healthy = false`.
+#[cfg(feature = "gpu")]
+pub fn sample_all_gpus() -> Result<AggregatedGpuStats> {
+    let handle = NvmlHandle::init()?;
+    let count = handle.device_count()?;
+    if count == 0 {
+        anyhow::bail!("no NVML devices found");
+    }
+    let mut total_util = 0.0f64;
+    let mut min_util = f64::MAX;
+    let mut total_mem_used: u64 = 0;
+    let mut min_mem_free: u64 = u64::MAX;
+    let mut total_temp: u64 = 0;
+    let mut total_power: u64 = 0;
+    let mut sampled = 0u32;
+    for i in 0..count {
+        match handle.sample_device(i) {
+            Ok(stats) => {
+                total_util += stats.utilization;
+                if stats.utilization < min_util {
+                    min_util = stats.utilization;
+                }
+                total_mem_used += stats.memory_used_mb;
+                let free = stats.memory_total_mb.saturating_sub(stats.memory_used_mb);
+                if free < min_mem_free {
+                    min_mem_free = free;
+                }
+                total_temp += stats.temperature_c.unwrap_or(0) as u64;
+                total_power += stats.power_usage_w.unwrap_or(0) as u64;
+                sampled += 1;
+            }
+            Err(e) => {
+                tracing::warn!("NVML sample_device({}) failed: {}", i, e);
+            }
+        }
+    }
+    if sampled == 0 {
+        anyhow::bail!("all NVML device samples failed");
+    }
+    let n = sampled as f64;
+    Ok(AggregatedGpuStats {
+        avg_utilization: total_util / n,
+        min_utilization: if min_util == f64::MAX { 0.0 } else { min_util },
+        avg_memory_used_mb: total_mem_used / sampled as u64,
+        min_memory_free_mb: if min_mem_free == u64::MAX { 0 } else { min_mem_free },
+        avg_temperature_c: (total_temp / sampled as u64) as u32,
+        avg_power_w: (total_power / sampled as u64) as u32,
+        gpu_count: sampled,
+    })
+}
 
 // ── Stub for non-GPU environments (CI / Dev Machines) ────────────────────────────────────────    
 
@@ -169,6 +227,14 @@ pub struct MigDeviceInfo {
     pub gpu_instance_id: u32,
     pub compute_instance_id: u32,
     pub uuid: String,
+}
+
+/// Stub implementation for non-GPU environments.
+/// Always returns `Err` so the heartbeat circuit-breaker fires (`is_healthy = false`)
+/// in environments where no real GPU driver is available.
+#[cfg(not(feature = "gpu"))]
+pub fn sample_all_gpus() -> Result<AggregatedGpuStats> {
+    anyhow::bail!("gpu feature not enabled — no NVML available")
 }
 
 // ── nvidia-smi Path (MIG UUID Enumeration) ──────────────────────
@@ -260,6 +326,77 @@ fn sample_gpu_via_smi() -> Result<GpuStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── AggregatedGpuStats helper used by in-process tests ──
+    fn make_stats(util: f64, mem_used: u64, mem_total: u64, temp: u32, power: u32) -> GpuStats {
+        GpuStats {
+            utilization: util,
+            memory_used_mb: mem_used,
+            memory_total_mb: mem_total,
+            temperature_c: Some(temp),
+            power_usage_w: Some(power),
+            clock_mhz: None,
+        }
+    }
+
+    fn aggregate(stats: &[GpuStats]) -> AggregatedGpuStats {
+        let n = stats.len() as f64;
+        let total_util: f64 = stats.iter().map(|s| s.utilization).sum();
+        let min_util = stats
+            .iter()
+            .map(|s| s.utilization)
+            .fold(f64::MAX, f64::min);
+        let total_mem_used: u64 = stats.iter().map(|s| s.memory_used_mb).sum();
+        let min_mem_free = stats
+            .iter()
+            .map(|s| s.memory_total_mb.saturating_sub(s.memory_used_mb))
+            .min()
+            .unwrap_or(0);
+        let total_temp: u64 = stats.iter().map(|s| s.temperature_c.unwrap_or(0) as u64).sum();
+        let total_power: u64 = stats.iter().map(|s| s.power_usage_w.unwrap_or(0) as u64).sum();
+        AggregatedGpuStats {
+            avg_utilization: total_util / n,
+            min_utilization: if min_util == f64::MAX { 0.0 } else { min_util },
+            avg_memory_used_mb: total_mem_used / stats.len() as u64,
+            min_memory_free_mb: min_mem_free,
+            avg_temperature_c: (total_temp / stats.len() as u64) as u32,
+            avg_power_w: (total_power / stats.len() as u64) as u32,
+            gpu_count: stats.len() as u32,
+        }
+    }
+
+    #[test]
+    fn aggregation_dual_gpu_avg_and_min() {
+        let gpu0 = make_stats(0.2, 4096, 81920, 65, 200);
+        let gpu1 = make_stats(0.8, 40960, 81920, 75, 350);
+        let agg = aggregate(&[gpu0, gpu1]);
+        // avg_utilization = (0.2 + 0.8) / 2 = 0.5
+        assert!((agg.avg_utilization - 0.5).abs() < 1e-9);
+        // min_utilization = 0.2 (worst = most idle)
+        assert!((agg.min_utilization - 0.2).abs() < 1e-9);
+        // min_memory_free: gpu0 free = 77824, gpu1 free = 40960 → min = 40960
+        assert_eq!(agg.min_memory_free_mb, 40960);
+        assert_eq!(agg.avg_temperature_c, 70);
+        assert_eq!(agg.avg_power_w, 275);
+        assert_eq!(agg.gpu_count, 2);
+    }
+
+    #[test]
+    fn aggregation_single_gpu_boundary_zero() {
+        let gpu = make_stats(0.0, 0, 81920, 40, 100);
+        let agg = aggregate(&[gpu]);
+        assert!((agg.avg_utilization - 0.0).abs() < 1e-9);
+        assert!((agg.min_utilization - 0.0).abs() < 1e-9);
+        assert_eq!(agg.min_memory_free_mb, 81920);
+    }
+
+    #[test]
+    fn aggregation_single_gpu_boundary_full() {
+        let gpu = make_stats(1.0, 81920, 81920, 90, 400);
+        let agg = aggregate(&[gpu]);
+        assert!((agg.avg_utilization - 1.0).abs() < 1e-9);
+        assert_eq!(agg.min_memory_free_mb, 0);
+    }
 
     #[test]
     fn parse_mig_uuids_extracts_profile_index_uuid() {

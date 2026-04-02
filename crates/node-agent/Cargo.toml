@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 axum.workspace = true
+chitchat.workspace = true
 proto-definitions = { path = "../proto-definitions" }
 runtime-bridge = { path = "../runtime-bridge" }
 serde.workspace = true
@@ -25,7 +26,7 @@ regex.workspace = true
 s3 = ["aws-sdk-s3", "aws-config"]
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.27", features = ["signal", "process"] }
+nix.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

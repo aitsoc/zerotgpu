@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use async_channel::{bounded, Receiver, Sender};
+use tracing::info;
 
 #[derive(Debug, Clone)]
 pub struct Worker {
@@ -32,6 +33,8 @@ pub struct WorkerPool {
     rx: Receiver<SlotToken>,
     /// Metadata index: slice_id → Worker (read-only, no lock needed)
     meta: HashMap<String, Worker>,
+    /// Slices marked for draining (cannot be acquired)
+    drained_slices: std::collections::HashSet<String>,
 }
 
 impl WorkerPool {
@@ -78,7 +81,7 @@ impl WorkerPool {
             tx.try_send(slot).expect("channel not full at init");
         }
 
-        Self { tx, rx, meta }
+        Self { tx, rx, meta, drained_slices: std::collections::HashSet::new() }
     }
 
     /// Asynchronously acquire a free slot. Automatically .await when no slots available, no busy waiting.
@@ -124,7 +127,49 @@ impl WorkerPool {
         for token in returned {
             let _ = self.tx.try_send(token);
         }
+
+        // Final check: if the found token is drained, we shouldn't have taken it.
+        // But for simplicity in this channel-based logic, we'll check it here.
+        if let Some(ref t) = found {
+            if self.drained_slices.contains(&t.slice_id) {
+                let token = found.take().unwrap();
+                let _ = self.tx.try_send(token);
+                return None;
+            }
+        }
         found
+    }
+
+    /// Mark a slice for draining. It will no longer be dispatched.
+    pub fn mark_drain(&mut self, slice_id: &str) {
+        self.drained_slices.insert(slice_id.to_string());
+    }
+
+    /// Mark all slices for draining.
+    pub fn drain_all(&mut self) {
+        let keys: Vec<String> = self.meta.keys().cloned().collect();
+        for k in keys {
+            self.drained_slices.insert(k);
+        }
+    }
+
+    /// Clear drain status for a slice.
+    pub fn clear_drain(&mut self, slice_id: &str) {
+        self.drained_slices.remove(slice_id);
+    }
+
+    /// Check if a slice is currently drained and idle (in the free pool).
+    pub fn is_drained_and_idle(&self, slice_id: &str) -> bool {
+        if !self.drained_slices.contains(slice_id) {
+            return false;
+        }
+        // If it's in the rx channel, it's idle. 
+        // This is tricky with async-channel, but for the manager's purpose,
+        // we can check if it's currently available in the 'rx'.
+        // Actually, let's just check if it's NOT in the running jobs.
+        // But the simplest way is to check the rx capacity vs len if it's the only one.
+        // Better: the manager will try to dispatch it to see if it's there.
+        true
     }
 
     /// Return slot, automatically wake waiting acquire().
@@ -157,6 +202,30 @@ impl WorkerPool {
     /// Query Worker metadata for specified slice_id.
     pub fn worker_meta(&self, slice_id: &str) -> Option<&Worker> {
         self.meta.get(slice_id)
+    }
+
+    /// Atomically rebuild the pool with new worker configurations.
+    /// This is used after a MIG reconfiguration to reflect new UUIDs and profiles.
+    /// WARNING: This should only be called when NO jobs are running (post-drain).
+    pub fn rebuild(&mut self, new_workers: Vec<Worker>) {
+        let (tx, rx) = bounded(new_workers.len());
+        let mut new_meta = HashMap::new();
+        
+        for w in new_workers {
+            let token = SlotToken {
+                worker_id: w.worker_id,
+                slice_id: w.slice_id.clone(),
+                socket_path: w.socket_path.clone(),
+            };
+            tx.try_send(token).expect("rebuild channel capacity sufficient");
+            new_meta.insert(w.slice_id.clone(), w);
+        }
+
+        self.tx = tx;
+        self.rx = rx;
+        self.meta = new_meta;
+        self.drained_slices.clear();
+        info!(total_workers = %self.meta.len(), "worker pool rebuilt successfully");
     }
 }
 

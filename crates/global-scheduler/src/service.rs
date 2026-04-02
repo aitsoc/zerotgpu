@@ -58,6 +58,9 @@ impl<C: Clock> SchedulerControl for SchedulerGrpcService<C> {
                 tier,
                 size,
                 req.duration_hint_secs,
+                req.image_ref,
+                req.env_vars,
+                req.secrets,
             )
             .await
             .map_err(|e| Status::resource_exhausted(e.to_string()))?;
@@ -214,6 +217,11 @@ impl<C: Clock> SchedulerControl for SchedulerGrpcService<C> {
                 health: n.health,
                 worker_pool_health: n.worker_pool_health,
                 running_jobs: n.running_jobs,
+                avg_utilization: n.avg_utilization,
+                min_utilization: n.min_utilization,
+                avg_gpu_temp: n.avg_gpu_temp,
+                avg_gpu_power: n.avg_gpu_power,
+                is_healthy: n.is_healthy,
             })
             .collect();
         Ok(Response::new(ClusterStatusResponse {
@@ -237,6 +245,7 @@ impl<C: Clock> SchedulerControl for SchedulerGrpcService<C> {
             free_admission,
             pro_admission,
             enterprise_admission,
+            xlarge_p95_wait_secs: self.scheduler.xlarge_p95_wait_secs().await,
         }))
     }
 }

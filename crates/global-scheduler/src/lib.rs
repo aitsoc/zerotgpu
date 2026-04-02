@@ -1,8 +1,11 @@
+pub mod coordination;
+pub mod discovery;
 pub mod http;
 pub mod queue;
 pub mod quota;
 pub mod service;
 pub mod state;
+pub mod tikv_raft;
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -103,6 +106,9 @@ pub struct GlobalScheduler<C: Clock = RealClock> {
     pending: Arc<DashMap<String, tokio::sync::oneshot::Sender<ScheduleCommand>>>,
     notify_tx: watch::Sender<()>,
     notify_rx: watch::Receiver<()>,
+    discovery: Option<Arc<discovery::ChitchatDiscovery>>,
+    elector: Option<Arc<coordination::DEngineElector>>,
+    xlarge_wait_times: Arc<RwLock<std::collections::VecDeque<f64>>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -116,12 +122,21 @@ pub struct QueueStats {
 }
 
 impl<C: Clock> GlobalScheduler<C> {
-    pub fn new(clock: C, config: SchedulerConfig) -> Self {
-        Self::with_state_store(
-            clock,
-            config,
-            Arc::new(state::InMemoryStateStore::default()),
-        )
+    pub async fn new(clock: C, config: SchedulerConfig) -> anyhow::Result<Self> {
+        let state_store: Arc<dyn state::SchedulerStateStore> = match config.state_backend {
+            shared_utils::config::StateBackend::InMemory => {
+                Arc::new(state::InMemoryStateStore::default())
+            }
+            shared_utils::config::StateBackend::TiKV => {
+                let store = state::TiKVStateStore::connect(
+                    config.tikv_pd_endpoints.clone(),
+                    "zerotgpu".to_string(), // Use a fixed prefix or config
+                )
+                .await?;
+                Arc::new(store)
+            }
+        };
+        Ok(Self::with_state_store(clock, config, state_store))
     }
 
     pub fn with_state_store(
@@ -147,7 +162,18 @@ impl<C: Clock> GlobalScheduler<C> {
             pending: Arc::new(DashMap::new()),
             notify_tx,
             notify_rx,
+            discovery: None,
+            elector: None,
+            xlarge_wait_times: Arc::new(RwLock::new(std::collections::VecDeque::with_capacity(100))),
         }
+    }
+
+    pub fn set_discovery(&mut self, discovery: Arc<discovery::ChitchatDiscovery>) {
+        self.discovery = Some(discovery);
+    }
+
+    pub fn set_elector(&mut self, elector: Arc<coordination::DEngineElector>) {
+        self.elector = Some(elector);
     }
 
     pub fn now(&self) -> f64 {
@@ -161,6 +187,9 @@ impl<C: Clock> GlobalScheduler<C> {
         tier: UserTier,
         size: GpuSize,
         hint_secs: f64,
+        image_ref: String,
+        env_vars: std::collections::HashMap<String, String>,
+        secrets: std::collections::HashMap<String, String>,
     ) -> Result<tokio::sync::oneshot::Receiver<ScheduleCommand>, QuotaError> {
         let now = self.now();
         let cost = hint_secs * size.quota_multiplier() as f64;
@@ -177,6 +206,9 @@ impl<C: Clock> GlobalScheduler<C> {
             tier.clone(),
             size,
             hint_secs,
+            image_ref,
+            env_vars,
+            secrets,
             &*self.clock,
         );
         let vft = {
@@ -229,6 +261,23 @@ impl<C: Clock> GlobalScheduler<C> {
         mut leadership_rx: watch::Receiver<bool>,
     ) {
         let mut rx = scheduler.notify_rx.clone();
+        
+        // Start discovery sync loop if discovery is enabled
+        if let Some(discovery) = &scheduler.discovery {
+            let scheduler_clone = scheduler.clone();
+            let discovery_clone = discovery.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    ticker.tick().await;
+                    let nodes = discovery_clone.nodes().await;
+                    for hb in nodes {
+                        scheduler_clone.register_node(hb).await;
+                    }
+                }
+            });
+        }
+
         loop {
             if !*leadership_rx.borrow() {
                 let _ = leadership_rx.changed().await;
@@ -535,6 +584,14 @@ impl<C: Clock> GlobalScheduler<C> {
     }
 
     async fn dispatch(&self, job: JobMeta, allow_degraded: bool) {
+        if job.size == GpuSize::XLarge {
+            let wait_time = self.now() - job.enqueued_secs;
+            let mut q = self.xlarge_wait_times.write().await;
+            if q.len() >= 100 {
+                q.pop_front();
+            }
+            q.push_back(wait_time);
+        }
         let started = std::time::Instant::now();
         // publish per-space engine metrics before dispatch
         self.publish_engine_metrics(&job.space_id).await;
@@ -570,6 +627,9 @@ impl<C: Clock> GlobalScheduler<C> {
             node_id: node_id.clone(),
             slice_id: slice_id.clone(),
             timeout_secs: (job.duration_hint * 1.5).ceil() as u64,
+            image_ref: job.image_ref.clone(),
+            env_vars: job.env_vars.clone(),
+            secrets: job.secrets.clone(),
         };
         let _ = self
             .state
@@ -598,6 +658,9 @@ impl<C: Clock> GlobalScheduler<C> {
                     node_id,
                     slice_id,
                     timeout_secs: (job.duration_hint * 1.5).ceil() as u64,
+                    image_ref: job.image_ref.clone(),
+                    env_vars: job.env_vars.clone(),
+                    secrets: job.secrets.clone(),
                 })
                 .await;
         } else {
@@ -617,6 +680,18 @@ impl<C: Clock> GlobalScheduler<C> {
         let (level, _) = self.admission_state().await;
         self.metrics
             .set_backpressure(shared_utils::admission::backpressure_level_label(level));
+    }
+
+    pub async fn xlarge_p95_wait_secs(&self) -> f64 {
+        let q = self.xlarge_wait_times.read().await;
+        if q.is_empty() {
+            return 0.0;
+        }
+        let mut sorted: Vec<f64> = q.iter().cloned().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = (sorted.len() as f64 * 0.95).round() as usize;
+        let idx = idx.saturating_sub(1).min(sorted.len() - 1);
+        sorted[idx]
     }
 
     /// Publish per-space Gittins engine metrics (overrun rate, prior mode, confidence).
@@ -752,8 +827,8 @@ mod tests {
     async fn scheduler_dispatches_job() {
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         scheduler
             .register_node(NodeHeartbeat {
                 node_id: "node-a".into(),
@@ -763,11 +838,13 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:50052".into(),
                 worker_pool_health: 1,
                 running_jobs: 0,
+                avg_utilization: 0.2, min_utilization: 0.1,
+                avg_gpu_temp: 65, avg_gpu_power: 200, is_healthy: true,
             })
             .await;
         tokio::spawn(GlobalScheduler::run_loop(scheduler.clone()));
         let rx = scheduler
-            .submit("u", "space", UserTier::Pro, GpuSize::Large, 20.0)
+            .submit("u", "space", UserTier::Pro, GpuSize::Large, 20.0, "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new())
             .await
             .unwrap();
         let cmd = tokio::time::timeout(Duration::from_secs(2), rx)
@@ -781,8 +858,8 @@ mod tests {
     async fn scheduler_admission_rejects_free_when_degraded_dispatches_exist() {
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         let _ = scheduler
             .submit(
                 "u-admit",
@@ -790,6 +867,7 @@ mod tests {
                 UserTier::Pro,
                 GpuSize::Large,
                 20.0,
+                "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new(),
             )
             .await
             .unwrap();
@@ -821,8 +899,8 @@ mod tests {
 
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         let _ = scheduler
             .submit(
                 "seed-user",
@@ -830,6 +908,7 @@ mod tests {
                 UserTier::Pro,
                 GpuSize::Large,
                 20.0,
+                "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new(),
             )
             .await
             .unwrap();
@@ -857,6 +936,8 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:59995".into(),
                 worker_pool_health: 6,
                 running_jobs: 0,
+                avg_utilization: 0.2, min_utilization: 0.1,
+                avg_gpu_temp: 65, avg_gpu_power: 200, is_healthy: true,
             })
             .await;
 
@@ -881,6 +962,9 @@ mod tests {
                 tier: "free".into(),
                 gpu_size: "large".into(),
                 duration_hint_secs: 5.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
             })
             .await;
         assert_eq!(free.unwrap_err().code(), tonic::Code::ResourceExhausted);
@@ -895,6 +979,9 @@ mod tests {
                 tier: "enterprise".into(),
                 gpu_size: "large".into(),
                 duration_hint_secs: 5.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
             })
             .await;
         assert!(enterprise.is_ok());
@@ -907,8 +994,8 @@ mod tests {
 
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         tokio::spawn(GlobalScheduler::run_loop(scheduler.clone()));
         let scheduler_service = service::SchedulerGrpcService::new(scheduler.clone());
         tokio::spawn(async move {
@@ -925,7 +1012,7 @@ mod tests {
             node_agent::uds::start_mock_worker_pool(&guard);
         }
         let node_service =
-            NodeExecutionService::new(pool, Arc::new("http://127.0.0.1:51051".into()));
+            NodeExecutionService::new(pool, Arc::new(node_agent::image_manager::ImageManager::default()), Arc::new("http://127.0.0.1:51051".into()));
         tokio::spawn(async move {
             Server::builder()
                 .add_service(NodeExecutionServer::new(node_service))
@@ -948,6 +1035,8 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:51052".into(),
                 worker_pool_health: 6,
                 running_jobs: 0,
+                avg_utilization: 0.2, min_utilization: 0.1,
+                avg_gpu_temp: 65, avg_gpu_power: 200, is_healthy: true,
             })
             .await
             .unwrap();
@@ -959,6 +1048,9 @@ mod tests {
                 tier: "pro".into(),
                 gpu_size: "large".into(),
                 duration_hint_secs: 5.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
             })
             .await
             .unwrap()
@@ -978,8 +1070,8 @@ mod tests {
 
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         tokio::spawn(GlobalScheduler::run_loop(scheduler.clone()));
         let scheduler_service = service::SchedulerGrpcService::new(scheduler.clone());
         tokio::spawn(async move {
@@ -996,7 +1088,7 @@ mod tests {
             node_agent::uds::start_mock_worker_pool(&guard);
         }
         let node_service =
-            NodeExecutionService::new(pool, Arc::new("http://127.0.0.1:52051".into()));
+            NodeExecutionService::new(pool, Arc::new(node_agent::image_manager::ImageManager::default()), Arc::new("http://127.0.0.1:52051".into()));
         tokio::spawn(async move {
             Server::builder()
                 .add_service(NodeExecutionServer::new(node_service))
@@ -1019,6 +1111,8 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:52052".into(),
                 worker_pool_health: 6,
                 running_jobs: 0,
+                avg_utilization: 0.2, min_utilization: 0.1,
+                avg_gpu_temp: 65, avg_gpu_power: 200, is_healthy: true,
             })
             .await
             .unwrap();
@@ -1030,6 +1124,9 @@ mod tests {
                 tier: "pro".into(),
                 gpu_size: "large".into(),
                 duration_hint_secs: 5.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
             })
             .await
             .unwrap()
@@ -1069,8 +1166,8 @@ mod tests {
 
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         tokio::spawn(GlobalScheduler::run_loop(scheduler.clone()));
         let scheduler_service = service::SchedulerGrpcService::new(scheduler.clone());
         tokio::spawn(async move {
@@ -1087,7 +1184,7 @@ mod tests {
             node_agent::uds::start_mock_worker_pool(&guard);
         }
         let node_service =
-            NodeExecutionService::new(pool, Arc::new("http://127.0.0.1:54051".into()))
+            NodeExecutionService::new(pool, Arc::new(node_agent::image_manager::ImageManager::default()), Arc::new("http://127.0.0.1:54051".into()))
                 .with_fail_all(true);
         tokio::spawn(async move {
             Server::builder()
@@ -1111,6 +1208,8 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:54052".into(),
                 worker_pool_health: 0,
                 running_jobs: 1,
+                avg_utilization: 0.2, min_utilization: 0.1,
+                avg_gpu_temp: 70, avg_gpu_power: 220, is_healthy: true,
             })
             .await
             .unwrap();
@@ -1122,6 +1221,9 @@ mod tests {
                 tier: "pro".into(),
                 gpu_size: "large".into(),
                 duration_hint_secs: 5.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
             })
             .await
             .unwrap()
@@ -1153,8 +1255,8 @@ mod tests {
 
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         tokio::spawn(GlobalScheduler::run_loop(scheduler.clone()));
         let scheduler_service = service::SchedulerGrpcService::new(scheduler.clone());
         tokio::spawn(async move {
@@ -1171,7 +1273,7 @@ mod tests {
             node_agent::uds::start_mock_worker_pool(&guard);
         }
         let node_service =
-            NodeExecutionService::new(pool, Arc::new("http://127.0.0.1:56051".into()));
+            NodeExecutionService::new(pool, Arc::new(node_agent::image_manager::ImageManager::default()), Arc::new("http://127.0.0.1:56051".into()));
         tokio::spawn(async move {
             Server::builder()
                 .add_service(NodeExecutionServer::new(node_service))
@@ -1194,6 +1296,8 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:56052".into(),
                 worker_pool_health: 6,
                 running_jobs: 0,
+                avg_utilization: 0.2, min_utilization: 0.1,
+                avg_gpu_temp: 65, avg_gpu_power: 200, is_healthy: true,
             })
             .await
             .unwrap();
@@ -1205,6 +1309,9 @@ mod tests {
                 tier: "pro".into(),
                 gpu_size: "large".into(),
                 duration_hint_secs: 5.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
             })
             .await
             .unwrap()
@@ -1231,9 +1338,8 @@ mod tests {
         assert!(kinds.iter().any(|kind| kind == "queued"));
         assert!(kinds.iter().any(|kind| kind == "dispatched"));
         assert!(kinds.iter().any(|kind| kind == "running"));
-        assert!(kinds.iter().any(|kind| kind == "worker_started"));
+        assert!(kinds.iter().any(|kind| kind == "container_started"));
         assert!(kinds.iter().any(|kind| kind == "worker_log"));
-        assert!(kinds.iter().any(|kind| kind == "worker_completed"));
         assert!(kinds.iter().any(|kind| kind == "completed"));
     }
 
@@ -1241,8 +1347,8 @@ mod tests {
     async fn queue_stats_tracks_tier_and_size() {
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         scheduler
             .register_node(NodeHeartbeat {
                 node_id: "node-stats".into(),
@@ -1252,13 +1358,15 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:59998".into(),
                 worker_pool_health: 1,
                 running_jobs: 0,
+                avg_utilization: 0.2, min_utilization: 0.1,
+                avg_gpu_temp: 65, avg_gpu_power: 200, is_healthy: true,
             })
             .await;
         let _ = scheduler
-            .submit("u1", "s1", UserTier::Free, GpuSize::Large, 30.0)
+            .submit("u1", "s1", UserTier::Free, GpuSize::Large, 30.0, "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new())
             .await;
         let _ = scheduler
-            .submit("u2", "s2", UserTier::Pro, GpuSize::XLarge, 30.0)
+            .submit("u2", "s2", UserTier::Pro, GpuSize::XLarge, 30.0, "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new())
             .await;
         let stats = scheduler.queue_stats().await;
         assert_eq!(stats.total, 2);
@@ -1273,8 +1381,8 @@ mod tests {
     async fn capacity_summary_tracks_nodes_and_free_slices() {
         let scheduler = Arc::new(GlobalScheduler::new(
             MockClock::default(),
-            SchedulerConfig::default(),
-        ));
+            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
+        ).await.unwrap());
         scheduler
             .register_node(NodeHeartbeat {
                 node_id: "node-cap-a".into(),
@@ -1284,6 +1392,8 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:59997".into(),
                 worker_pool_health: 6,
                 running_jobs: 0,
+                avg_utilization: 0.2, min_utilization: 0.1,
+                avg_gpu_temp: 65, avg_gpu_power: 200, is_healthy: true,
             })
             .await;
         scheduler
@@ -1295,6 +1405,8 @@ mod tests {
                 execution_endpoint: "http://127.0.0.1:59996".into(),
                 worker_pool_health: 4,
                 running_jobs: 2,
+                avg_utilization: 0.4, min_utilization: 0.3,
+                avg_gpu_temp: 70, avg_gpu_power: 250, is_healthy: true,
             })
             .await;
         let capacity = scheduler.capacity_summary().await;

@@ -188,7 +188,7 @@ Final_Priority(j, t) =
 │  │  · xlarge tasks consume 2× quota (aligned with official rules)          │  │
 │  └─────────────────────────────────────────────────────────────────────────┘  │
 │                                                                                │
-│  etcd: NodeStatus persistence · Prior DB persistence · Distributed election  │
+│  Tikv: NodeStatus persistence · Prior DB persistence · Distributed election  │
 └──────────────────────┬──────────────────────────────┬─────────────────────────┘
                        │ gRPC ScheduleCommand          │ gRPC ScheduleCommand
 ┌──────────────────────▼──────────────┐  ┌─────────────▼───────────────────────┐
@@ -208,7 +208,7 @@ Final_Priority(j, t) =
 │  MIG Profile Affinity               │  │  AoT Compile Cache                  │
 │  6×3g.71gb + 1×7g.141gb            │  │  · Content-Addressable (.so)        │
 │  Dynamic adaptive (traffic-predict)  │  │  · L1: Worker mem / L2: NVMe       │
-│                                     │  │  · L3: etcd index + object store   │
+│                                     │  │  · L3: Tikv index + object store   │
 │  Soft Preemption (3-level)           │  │                                     │
 │  · L1: safe-point checkpoint        │  │  GPU Page Table                     │
 │  · L2: SIGTERM + partial result     │  │  Empty→Loading→Active→             │
@@ -402,7 +402,7 @@ Dynamic Reconfiguration Trigger Conditions (any satisfied):
 
 Reconfiguration Cost Control:
   · GPU Reset takes ~30s, node offline during this period
-  · Maximum 2 reconfigurations per hour (etcd distributed lock)
+  · Maximum 2 reconfigurations per hour (Tikv distributed lock)
   · Drain node queue before reconfiguration (soft shutdown graceful drain)
 
 Traffic Prediction (simple version, sufficient for practical use):
@@ -428,7 +428,7 @@ L2: NVMe SSD (node local /cache/aoti/)
     Hit latency: dlopen ~50ms
 
 L3: Object Storage (cluster-wide shared, S3 compatible interface)
-    etcd maintains cache_key → storage_path index
+    Tikv maintains cache_key → storage_path index
     Hit latency: Download .so ~2-5s (vs recompilation 60-120s)
     Invalidation condition: torch/cuda version upgrade (key changes, auto-invalid)
 
@@ -460,7 +460,7 @@ hf-spaces-scheduler/
 │   │   │   ├── lib.rs             # GlobalScheduler main structure
 │   │   │   ├── queue.rs           # Dual queue (EDF + W2DG+)
 │   │   │   ├── quota.rs           # Dual-bucket quota + refund
-│   │   │   └── state.rs           # etcd persistence + heartbeat management
+│   │   │   └── state.rs           # Tikv persistence + heartbeat management
 │   │   └── Cargo.toml
 │   │
 │   ├── gittins-engine/            # Core algorithm library (independent crate, unit testable)
@@ -530,7 +530,7 @@ dashmap        = "6.1"              # Lockless concurrent HashMap (NodeStatus Ma
 priority-queue = "2.1"              # Heap with priority update (W2DG+ queue)
 
 # Distributed coordination
-etcd-client    = "0.14"
+tikv-client    = "0.14"
 
 # Persistent queue (backpressure Throttle path)
 async-nats     = "0.37"
@@ -577,7 +577,7 @@ Phase P0 (2 weeks) — Core Algorithm Runnable
   Week 2:
     ☐ global-scheduler: W2DG+ dual queue (BinaryHeap<EDF> + BinaryHeap<W2DG+>)
     ☐ global-scheduler: Dual-bucket quota + precise refund
-    ☐ global-scheduler: etcd heartbeat persistence
+    ☐ global-scheduler: tikv heartbeat persistence
     ☐ Integration test: Verify 2D-Gittins scheduling decision correctness under multi-MIG slices
 
 Phase P1 (3 weeks) — Node Execution Layer
@@ -605,9 +605,9 @@ Phase P2 (4 weeks) — Production Quality
     ☐ gittins-engine: Complete 4 distribution families + KS test (Weibull, Pareto, Mixture)
 
   Week 8-9:
-    ☐ node-agent: AoT Cache L3 (etcd index + S3 object storage)
+    ☐ node-agent: AoT Cache L3 (Tikv index + S3 object storage)
     ☐ node-agent: MIG dynamic reconfiguration + traffic prediction
-    ☐ Chaos engineering tests: Worker crash / etcd partition / GPU Reset scenarios
+    ☐ Chaos engineering tests: Worker crash / Tikv partition / GPU Reset scenarios
 
 Phase P3 (Continuous) — Extreme Optimization
 

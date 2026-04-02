@@ -108,6 +108,9 @@ pub struct JobMeta {
     pub duration_hint: f64,
     pub enqueued_secs: f64,
     pub slo_deadline: f64,
+    pub image_ref: String,
+    pub env_vars: std::collections::HashMap<String, String>,
+    pub secrets: std::collections::HashMap<String, String>,
 }
 
 impl JobMeta {
@@ -117,6 +120,9 @@ impl JobMeta {
         tier: UserTier,
         size: GpuSize,
         hint: f64,
+        image_ref: String,
+        env_vars: std::collections::HashMap<String, String>,
+        secrets: std::collections::HashMap<String, String>,
         clock: &dyn Clock,
     ) -> Self {
         let hint = if hint > 0.0 && hint.is_finite() {
@@ -135,6 +141,9 @@ impl JobMeta {
             duration_hint: hint,
             enqueued_secs: now,
             slo_deadline: now + hint * tier.slo_multiplier(),
+            image_ref,
+            env_vars,
+            secrets,
         }
     }
 
@@ -317,7 +326,17 @@ mod tests {
     async fn engine_state_updates_prior() {
         let state = EngineState::new();
         let clock = MockClock::default();
-        let job = JobMeta::new("u", "space", UserTier::Pro, GpuSize::Large, 20.0, &clock);
+        let job = JobMeta::new(
+            "u",
+            "space",
+            UserTier::Pro,
+            GpuSize::Large,
+            20.0,
+            "image".into(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            &clock,
+        );
         state.complete_job(&job, 22.0, 22.0).await;
         assert!(state.priors.read().await.contains_key("space"));
     }
@@ -326,7 +345,17 @@ mod tests {
     async fn engine_state_cusum_drift_resets_buckets() {
         let state = EngineState::new();
         let clock = MockClock::default();
-        let job = JobMeta::new("u", "space-drift", UserTier::Pro, GpuSize::Large, 5.0, &clock);
+        let job = JobMeta::new(
+            "u",
+            "space-drift",
+            UserTier::Pro,
+            GpuSize::Large,
+            5.0,
+            "image".into(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            &clock,
+        );
         // Establish baseline (short jobs)
         for _ in 0..60 {
             state.complete_job(&job, 5.0, 0.0).await;

@@ -10,19 +10,19 @@ Use this mode when you want a fast, single-machine setup.
 
 Characteristics:
 
-- no external etcd required
+- no external tikv required
 - scheduler state is in-memory
 - one scheduler instance
 - one or more node agents
 - HTTP gateway for ingress
 
-### Mode 2: Distributed Scheduler With Etcd
+### Mode 2: Distributed Scheduler With Tikv
 
 Use this mode when you want shared state, node TTL, and scheduler leader election.
 
 Characteristics:
 
-- scheduler state stored in etcd
+- scheduler state stored in tikv
 - multiple scheduler instances are possible
 - only the elected scheduler leader dispatches work
 - node heartbeats persist in shared state
@@ -34,7 +34,7 @@ Characteristics:
 - `global-scheduler` metrics: `127.0.0.1:9090`
 - `node-agent` gRPC: `127.0.0.1:50052`
 - `node-agent` metrics: `127.0.0.1:9091`
-- `etcd`: `127.0.0.1:2379`
+- `tikv`: `127.0.0.1:2379`
 
 ## Startup Order
 
@@ -46,9 +46,9 @@ Characteristics:
 4. verify `/admission` and `/metrics`
 5. send traffic through `/predict`
 
-### Etcd Mode
+### Tikv Mode
 
-1. start `etcd`
+1. start `tikv`
 2. start one or more `global-scheduler` instances
 3. start one or more `node-agent` instances
 4. start `api-gateway`
@@ -84,15 +84,15 @@ Each node agent should have unique values for:
 - `metrics_bind_addr`
 - `uds_root`
 
-Each scheduler instance in etcd mode should have a unique:
+Each scheduler instance in tikv mode should have a unique:
 
 - `scheduler_id`
 
-Shared scheduler values in etcd mode should include:
+Shared scheduler values in tikv mode should include:
 
-- `state_backend = Etcd`
-- `etcd_endpoints`
-- `etcd_prefix`
+- `state_backend = Tikv`
+- `tikv_endpoints`
+- `tikv_prefix`
 - `node_lease_ttl_secs`
 - `election_lease_ttl_secs`
 
@@ -120,10 +120,10 @@ Shared scheduler values in etcd mode should include:
 
 If the active scheduler leader exits:
 
-1. its etcd lease expires or lock ownership is lost
+1. its tikv lease expires or lock ownership is lost
 2. another scheduler instance can acquire leadership
 3. the new leader resumes the dispatch loop
-4. node heartbeats remain in etcd-backed state
+4. node heartbeats remain in tikv-backed state
 
 ### Node Failure
 
@@ -131,7 +131,7 @@ If a node agent stops heartbeating:
 
 1. node state becomes stale
 2. scheduler selection logic avoids stale nodes
-3. etcd-backed node key expires after TTL
+3. tikv-backed node key expires after TTL
 
 ### Worker Failure
 
@@ -144,7 +144,7 @@ If a worker subprocess exits:
 
 ## Operational Notes
 
-- The current repository defaults to `InMemory` scheduler state; etcd mode must be enabled by configuration.
+- The current repository defaults to `InMemory` scheduler state; tikv mode must be enabled by configuration.
 - Worker subprocess output is currently suppressed by design; use task events and metrics for visibility.
 - AoT cache artifacts and checkpoints are written to local filesystem paths under the configured `uds_root` and `/tmp/zerotgpu/checkpoints`.
 - This repository currently lacks full environment-variable loading and production packaging; deployment is easiest through direct Rust binaries.

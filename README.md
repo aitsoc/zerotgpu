@@ -6,7 +6,7 @@ The repository is organized as a Cargo workspace and currently implements:
 
 - An HTTP API gateway
 - A global scheduler with policy-aware dispatch
-- An etcd-backed state layer with leader election
+- An tikv-backed state layer with leader election
 - A node agent with gRPC execution, UDS workers, checkpointing, and AoT cache materialization
 - A runtime bridge for CUDA/NVML-facing boundaries
 - Shared protobuf contracts, configuration, and metrics utilities
@@ -28,7 +28,7 @@ flowchart LR
     Client[Client / Inference Caller]
     Gateway[api-gateway<br/>HTTP + SSE]
     Scheduler[global-scheduler<br/>gRPC + Metrics]
-    Etcd[(etcd)]
+    tikv[(tikv)]
     Node[node-agent<br/>gRPC + Metrics]
     Workers[Worker Subprocess Pool<br/>UDS per worker]
     Runtime[runtime-bridge<br/>CUDA / NVML boundary]
@@ -37,7 +37,7 @@ flowchart LR
 
     Client --> Gateway
     Gateway --> Scheduler
-    Scheduler <--> Etcd
+    Scheduler <--> tikv
     Scheduler --> Node
     Node --> Workers
     Workers --> Runtime
@@ -92,8 +92,8 @@ Its responsibilities include:
 - degraded and fallback dispatch tracking
 - task event persistence and streaming
 - node registration and cluster summaries
-- etcd-backed distributed state
-- etcd-based leader election
+- tikv-backed distributed state
+- tikv-based leader election
 
 Default interfaces:
 
@@ -146,9 +146,9 @@ This allows the scheduler to make different choices for:
 Two state backends are implemented:
 
 - `InMemoryStateStore`
-- `EtcdStateStore`
+- `tikvStateStore`
 
-The etcd path already supports:
+The tikv path already supports:
 
 - node heartbeat persistence
 - lease-backed node TTL
@@ -156,9 +156,9 @@ The etcd path already supports:
 - watch-based node cache updates
 - persisted job lifecycle state
 - cluster-load reads from shared state
-- leader election using etcd lock plus lease ownership
+- leader election using tikv lock plus lease ownership
 
-In etcd mode, only the elected leader runs the scheduler dispatch loop.
+In tikv mode, only the elected leader runs the scheduler dispatch loop.
 
 ## Execution Design
 
@@ -227,7 +227,7 @@ sequenceDiagram
 sequenceDiagram
     participant S1 as scheduler A
     participant S2 as scheduler B
-    participant E as etcd
+    participant E as tikv
 
     S1->>E: lease_grant + lock
     E-->>S1: leadership acquired
@@ -390,7 +390,7 @@ Important defaults:
 - `SchedulerConfig.grpc_bind_addr = 127.0.0.1:50051`
 - `SchedulerConfig.metrics_bind_addr = 127.0.0.1:9090`
 - `SchedulerConfig.state_backend = InMemory`
-- `SchedulerConfig.etcd_endpoints = ["http://127.0.0.1:2379"]`
+- `SchedulerConfig.tikv_endpoints = ["http://127.0.0.1:2379"]`
 - `NodeAgentConfig.execution_bind_addr = 127.0.0.1:50052`
 - `NodeAgentConfig.execution_endpoint = http://127.0.0.1:50052`
 - `NodeAgentConfig.metrics_bind_addr = 127.0.0.1:9091`
@@ -470,7 +470,7 @@ curl -N http://127.0.0.1:8080/tasks/<job_id>/events/stream
 
 For local or containerized deployment, bring services up in this order:
 
-1. `etcd`, if using the distributed state backend
+1. `tikv`, if using the distributed state backend
 2. `global-scheduler`
 3. `node-agent` instances
 4. `api-gateway`
@@ -489,11 +489,11 @@ For a multi-node setup, each node agent should use a distinct:
 - `metrics_bind_addr`
 - `uds_root`
 
-For etcd mode, the scheduler should be configured with:
+For tikv mode, the scheduler should be configured with:
 
-- `state_backend = Etcd`
-- `etcd_endpoints`
-- `etcd_prefix`
+- `state_backend = tikv`
+- `tikv_endpoints`
+- `tikv_prefix`
 - `scheduler_id`
 
 ## Example Local Topologies
@@ -519,14 +519,14 @@ flowchart LR
     Gateway["api-gateway"]
     SchedulerA["scheduler A"]
     SchedulerB["scheduler B"]
-    Etcd[(etcd)]
+    tikv[(tikv)]
     Node1["node-agent 1"]
     Node2["node-agent 2"]
 
     Gateway --> SchedulerA
     Gateway --> SchedulerB
-    SchedulerA <--> Etcd
-    SchedulerB <--> Etcd
+    SchedulerA <--> tikv
+    SchedulerB <--> tikv
     SchedulerA --> Node1
     SchedulerA --> Node2
     SchedulerB --> Node1
@@ -747,7 +747,7 @@ Key request/response roles:
 Implemented:
 
 - end-to-end gateway -> scheduler -> node-agent flow
-- etcd-backed state storage and scheduler leadership
+- tikv-backed state storage and scheduler leadership
 - tonic event streaming
 - HTTP task event history and SSE streaming
 - worker subprocess pool with supervision and restart tracking

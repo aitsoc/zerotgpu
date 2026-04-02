@@ -19,7 +19,7 @@
 | Concurrent Storage | Scheduling Queue | `tokio::sync::Mutex<BinaryHeap>` | Single-writer multi-reader for scheduling loop, Mutex sufficient, no need for lockless heap |
 | GPU Slot Pool | Slot Allocation | `async_channel` bounded | Natural backpressure: recv() automatically waits when no slots, no busy-waiting |
 | Lease Timeout | Worker Lease | `tokio::spawn` + `tokio::time::sleep` | Lightweight, no additional scheduler needed, zero-overhead integration with Tokio runtime |
-| Distributed Coordination | State Persistence | `etcd-client 0.14` | Strong consistency, watch semantics, leader election native support |
+| Distributed Coordination | State Persistence | `tikv-client 0.14` | Strong consistency, watch semantics, leader election native support |
 | Observability | Metrics | `prometheus 0.13` | Industry standard, complete Grafana ecosystem |
 | Observability | Tracing | `tracing` + `opentelemetry` | Unified structured logging and distributed tracing |
 | Serialization | Data Format | `serde` + `serde_json` + `prost` | JSON for config/HTTP, protobuf for gRPC hot path |
@@ -550,7 +550,7 @@ dashmap = "6"           # Sharded lockless HashMap, node status/task status stor
 async-channel = "2"     # MPMC bounded channel, GPU slot pool
 
 # ── Distributed Coordination ────────────────────────────────────────────────────────────────
-etcd-client = "0.14"    # etcd v3 client, state persistence + leader election
+tikv-client = "0.14"    # tikv v3 client, state persistence + leader election
 
 # ── GPU Management ──────────────────────────────────────────────────────────────────
 nvml-wrapper = { version = "0.10", optional = true }
@@ -600,7 +600,7 @@ crate dependency graph:
     ├── tonic (gRPC server)
     ├── axum (/metrics HTTP endpoint)
     ├── dashmap (jobs, active_vfts, pending)
-    ├── etcd-client (EtcdStateStore)
+    ├── tikv-client (TikvStateStore)
     ├── gittins-engine (ADAPT scoring)
     ├── proto-definitions
     └── shared-utils
@@ -665,7 +665,7 @@ Architecture document Part 2 mentions Redis is used for JWT quota snapshot reads
 But actual quota deduction and refund logic is completed in `global-scheduler` memory (`QuotaBuckets`),
 reasons:
 1. Quota operations require atomicity (check-and-decrement), Redis needs Lua scripts or transactions
-2. Scheduler is single leader (etcd election), memory quota state doesn't need cross-process synchronization
+2. Scheduler is single leader (tikv election), memory quota state doesn't need cross-process synchronization
 3. Redis introduces additional network RTT (~0.5ms), while quota checking is on the scheduling hot path
 
 Redis is only used for API Gateway's fast pre-check (coarse-grained, allows minor misjudgments),

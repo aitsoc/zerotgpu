@@ -9,7 +9,10 @@ anyhow.workspace = true
 axum.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true
-etcd-client.workspace = true
+chitchat.workspace = true
+d-engine.workspace = true
+openraft.workspace = true
+tikv-client.workspace = true
 gittins-engine = { path = "../gittins-engine" }
 proto-definitions = { path = "../proto-definitions" }
 serde.workspace = true

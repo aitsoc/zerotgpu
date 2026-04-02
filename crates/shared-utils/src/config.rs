@@ -42,10 +42,12 @@ pub struct SchedulerConfig {
     pub p95_hint_secs: f64,
     pub admission: AdmissionConfig,
     pub state_backend: StateBackend,
-    pub etcd_endpoints: Vec<String>,
-    pub etcd_prefix: String,
-    pub node_lease_ttl_secs: i64,
-    pub election_lease_ttl_secs: i64,
+    pub tikv_pd_endpoints: Vec<String>,
+    pub raft_node_id: u64,
+    pub raft_peers: Vec<String>,
+    pub chitchat_listen_addr: String,
+    pub chitchat_seeds: Vec<String>,
+    pub d_engine_config_raw: String,
 }
 
 impl Default for SchedulerConfig {
@@ -58,11 +60,13 @@ impl Default for SchedulerConfig {
             hard_deadline_secs: 15,
             p95_hint_secs: 30.0,
             admission: AdmissionConfig::default(),
-            state_backend: StateBackend::InMemory,
-            etcd_endpoints: vec!["http://127.0.0.1:2379".into()],
-            etcd_prefix: "/zerotgpu".into(),
-            node_lease_ttl_secs: 15,
-            election_lease_ttl_secs: 10,
+            state_backend: StateBackend::TiKV,
+            tikv_pd_endpoints: vec!["127.0.0.1:2379".into()],
+            raft_node_id: 1,
+            raft_peers: vec![],
+            chitchat_listen_addr: "127.0.0.1:10000".into(),
+            chitchat_seeds: vec![],
+            d_engine_config_raw: "".into(),
         }
     }
 }
@@ -71,7 +75,7 @@ impl Default for SchedulerConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum StateBackend {
     InMemory,
-    Etcd,
+    TiKV,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +88,8 @@ pub struct NodeAgentConfig {
     pub max_workers: usize,
     pub heartbeat_interval_ms: u64,
     pub metrics_bind_addr: String,
+    pub chitchat_listen_addr: String,
+    pub chitchat_seeds: Vec<String>,
 }
 
 impl Default for NodeAgentConfig {
@@ -97,6 +103,8 @@ impl Default for NodeAgentConfig {
             max_workers: 7,
             heartbeat_interval_ms: 5_000,
             metrics_bind_addr: "127.0.0.1:9091".into(),
+            chitchat_listen_addr: "127.0.0.1:11000".into(),
+            chitchat_seeds: vec!["127.0.0.1:10000".into()], // Default seed to scheduler
         }
     }
 }

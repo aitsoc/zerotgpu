@@ -12,7 +12,7 @@ The project is designed around five goals:
 2. Fairness under contention without giving up tail-latency protection.
 3. Clear separation between control plane, data plane, and runtime backends.
 4. Observable, testable, incremental implementation of a complex distributed system.
-5. A migration path from in-memory simulation to etcd-backed, multi-node coordination.
+5. A migration path from in-memory simulation to tikv-backed, multi-node coordination.
 
 ## What The Project Does
 
@@ -20,7 +20,7 @@ ZeroTGPU currently provides:
 
 - HTTP task submission, admission control, status queries, event history, and SSE event streaming.
 - A global scheduler with queueing, scoring, dispatch, fairness, quota enforcement, and cluster status reporting.
-- An etcd-backed state layer with node registration, task persistence, lease keepalive, watch caching, and leader election.
+- An tikv-backed state layer with node registration, task persistence, lease keepalive, watch caching, and leader election.
 - A node agent with gRPC execution endpoints, heartbeat reporting, worker supervision, UDS-based task execution, checkpoint generation, and AoT cache materialization.
 - Prometheus-style metrics for gateway, scheduler, and node agent.
 
@@ -35,7 +35,7 @@ The workspace is split into focused crates:
 - `crates/global-scheduler`
   - Owns global queueing and dispatch.
   - Exposes tonic gRPC APIs for task submission, heartbeat ingestion, lifecycle updates, cluster status, and task event streaming.
-  - Supports in-memory and etcd-backed state stores.
+  - Supports in-memory and tikv-backed state stores.
 
 - `crates/node-agent`
   - Represents a GPU node.
@@ -72,18 +72,18 @@ This makes the system suitable for mixed workloads where short interactive jobs,
 The scheduler persists node and job state through a pluggable state backend:
 
 - `InMemoryStateStore` for local development and deterministic tests.
-- `EtcdStateStore` for shared distributed state.
+- `tikvStateStore` for shared distributed state.
 
-The etcd implementation already includes:
+The tikv implementation already includes:
 
 - Node heartbeat persistence.
 - Lease-based node TTL.
 - Background keepalive.
 - Prefix watch caching for nodes.
 - Job state persistence.
-- Leader election using etcd `lock` plus lease ownership.
+- Leader election using tikv `lock` plus lease ownership.
 
-In etcd mode, only the elected scheduler leader runs the dispatch loop.
+In tikv mode, only the elected scheduler leader runs the dispatch loop.
 
 ## Execution Design
 
@@ -119,7 +119,7 @@ The project is a working distributed systems prototype, not a finished productio
 Implemented:
 
 - End-to-end gateway -> scheduler -> node-agent flow
-- etcd state storage and leader election
+- tikv state storage and leader election
 - tonic streaming for task events
 - UDS worker execution path
 - worker subprocess supervision

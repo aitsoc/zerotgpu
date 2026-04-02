@@ -28,13 +28,13 @@ pub struct CudaMemHandle {
     pub device: String,
     pub bytes: usize,
     pub ptr_repr: String,
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_os = "macos")))]
     dev_ptr: Option<usize>, // Store pointer address for Drop
 }
 
 impl Drop for CudaMemHandle {
     fn drop(&mut self) {
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", not(target_os = "macos")))]
         {
             if let Some(ptr_addr) = self.dev_ptr {
                 unsafe {
@@ -51,7 +51,7 @@ impl Drop for CudaMemHandle {
 
 // ── GPU Feature Path ──────────────────────────────────────────────────────────
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_os = "macos")))]
 mod cuda_impl {
     use super::*;
     use std::ffi::c_void;
@@ -249,7 +249,7 @@ mod cuda_impl {
 
 // ── Non-GPU Path (CI/Development Machine) ──────────────────────────────────────
 
-#[cfg(not(feature = "gpu"))]
+#[cfg(any(not(feature = "gpu"), target_os = "macos"))]
 mod cuda_impl {
     use super::*;
 
@@ -274,7 +274,7 @@ mod cuda_impl {
             device: device.into(),
             bytes,
             ptr_repr: format!("mock:{device}:{bytes}"),
-            #[cfg(feature = "gpu")]
+            #[cfg(all(feature = "gpu", not(target_os = "macos")))]
             dev_ptr: None,
         })
     }

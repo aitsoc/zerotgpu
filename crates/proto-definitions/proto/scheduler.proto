@@ -8,6 +8,9 @@ message SubmitTaskRequest {
   string tier = 3;
   string gpu_size = 4;
   double duration_hint_secs = 5;
+  string image_ref = 6;
+  map<string, string> env_vars = 7;
+  map<string, string> secrets = 8;
 }
 
 message ScheduleCommand {
@@ -15,6 +18,9 @@ message ScheduleCommand {
   string node_id = 2;
   string slice_id = 3;
   uint64 timeout_secs = 4;
+  string image_ref = 5;
+  map<string, string> env_vars = 6;
+  map<string, string> secrets = 7;
 }
 
 message NodeHeartbeat {
@@ -25,6 +31,12 @@ message NodeHeartbeat {
   string execution_endpoint = 5;
   uint32 worker_pool_health = 6;
   uint32 running_jobs = 7;
+  // ── Multi-GPU aggregated telemetry (added in v1.1) ──
+  double avg_utilization = 8;
+  double min_utilization = 9;
+  uint32 avg_gpu_temp = 10;
+  uint32 avg_gpu_power = 11;
+  bool is_healthy = 12;
 }
 
 message SubmitTaskResponse {
@@ -39,6 +51,9 @@ message ExecuteTaskRequest {
   string node_id = 2;
   string slice_id = 3;
   uint64 timeout_secs = 4;
+  string image_ref = 5;
+  map<string, string> env_vars = 6;
+  map<string, string> secrets = 7;
 }
 
 message ExecuteTaskResponse {
@@ -103,6 +118,12 @@ message NodeSummary {
   string health = 7;
   uint32 worker_pool_health = 8;
   uint32 running_jobs = 9;
+  // ── Multi-GPU aggregated telemetry (added in v1.1) ──
+  double avg_utilization = 10;
+  double min_utilization = 11;
+  uint32 avg_gpu_temp = 12;
+  uint32 avg_gpu_power = 13;
+  bool is_healthy = 14;
 }
 
 message ClusterStatusResponse {
@@ -126,6 +147,7 @@ message ClusterStatusResponse {
   string free_admission = 18;
   string pro_admission = 19;
   string enterprise_admission = 20;
+  double xlarge_p95_wait_secs = 21;
 }
 
 message Ack {
@@ -147,4 +169,18 @@ service SchedulerControl {
 
 service NodeExecution {
   rpc ExecuteTask(ExecuteTaskRequest) returns (ExecuteTaskResponse);
+}
+
+message RaftRequest {
+  bytes data = 1;
+}
+
+message RaftResponse {
+  bytes data = 1;
+}
+
+service RaftService {
+  rpc AppendEntries(RaftRequest) returns (RaftResponse);
+  rpc InstallSnapshot(RaftRequest) returns (RaftResponse);
+  rpc Vote(RaftRequest) returns (RaftResponse);
 }

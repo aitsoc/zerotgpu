@@ -40,6 +40,12 @@ pub struct PredictPayload {
     pub tier: String,
     pub gpu_size: String,
     pub duration_hint_secs: f64,
+    #[serde(default)]
+    pub image_ref: String,
+    #[serde(default)]
+    pub env_vars: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub secrets: std::collections::HashMap<String, String>,
 }
 
 pub fn router() -> Router<AppState> {
@@ -211,6 +217,9 @@ async fn predict(
             tier: effective_tier,
             gpu_size: payload.gpu_size,
             duration_hint_secs: payload.duration_hint_secs,
+            image_ref: payload.image_ref,
+            env_vars: payload.env_vars,
+            secrets: payload.secrets,
         })
         .await
         .map_err(|status| match status.code() {
