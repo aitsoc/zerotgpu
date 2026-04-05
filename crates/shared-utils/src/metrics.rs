@@ -6,7 +6,7 @@
 ///   Quota & Fairness: per-space overrun rate, prior mode, VFT slack
 use prometheus::{
     register_gauge_vec_with_registry, register_histogram_with_registry,
-    register_int_gauge_with_registry, register_int_gauge_vec_with_registry, Gauge, GaugeVec,
+    register_int_gauge_vec_with_registry, register_int_gauge_with_registry, Gauge, GaugeVec,
     Histogram, HistogramOpts, IntGauge, IntGaugeVec, Opts, Registry,
 };
 
@@ -90,8 +90,7 @@ impl Metrics {
         macro_rules! histogram {
             ($name:expr, $help:expr, $buckets:expr) => {
                 register_histogram_with_registry!(
-                    HistogramOpts::new(format!("{prefix}_{}", $name), $help)
-                        .buckets($buckets),
+                    HistogramOpts::new(format!("{prefix}_{}", $name), $help).buckets($buckets),
                     registry
                 )
                 .unwrap()
@@ -122,11 +121,7 @@ impl Metrics {
                 "Current backpressure level (1=active)",
                 &["level"]
             ),
-            overrun_rate: gauge_vec!(
-                "overrun_rate",
-                "Per-space EWMA overrun rate",
-                &["space_id"]
-            ),
+            overrun_rate: gauge_vec!("overrun_rate", "Per-space EWMA overrun rate", &["space_id"]),
             prior_mode: int_gauge_vec!(
                 "prior_mode",
                 "Per-space current prior distribution mode (1=active)",
@@ -195,7 +190,9 @@ mod tests {
         m.set_backpressure("normal");
         m.set_prior_mode("space-a", "log_normal");
         m.overrun_rate.with_label_values(&["space-a"]).set(0.1);
-        m.gittins_confidence.with_label_values(&["space-a"]).set(0.85);
+        m.gittins_confidence
+            .with_label_values(&["space-a"])
+            .set(0.85);
         m.vft_slack_ratio.set(0.9);
 
         let output = m.render();

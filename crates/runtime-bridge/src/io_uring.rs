@@ -75,7 +75,9 @@ mod tests {
 
     #[tokio::test]
     async fn prefetch_missing_file_returns_zero_not_error() {
-        let result = cold_page_prefetch("/nonexistent/path/file.so").await.unwrap();
+        let result = cold_page_prefetch("/nonexistent/path/file.so")
+            .await
+            .unwrap();
         assert_eq!(result.bytes_read, 0);
         assert!(!result.from_cache);
     }

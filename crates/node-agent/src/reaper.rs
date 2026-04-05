@@ -27,19 +27,26 @@ impl Reaper {
         let output = Command::new("podman")
             .arg("ps")
             .arg("-a")
-            .arg("--filter").arg("label=managed-by=zerotgpu")
-            .arg("--format").arg("{{.ID}} {{.Status}}")
+            .arg("--filter")
+            .arg("label=managed-by=zerotgpu")
+            .arg("--format")
+            .arg("{{.ID}} {{.Status}}")
             .output()
             .await?;
 
         if !output.status.success() {
-            anyhow::bail!("podman ps failed: {}", String::from_utf8_lossy(&output.stderr));
+            anyhow::bail!(
+                "podman ps failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 2 { continue; }
+            if parts.len() < 2 {
+                continue;
+            }
             let id = parts[0];
             let status = parts[1];
 
@@ -47,7 +54,12 @@ impl Reaper {
             // In ZeroTGPU, containers should be ephemeral (--rm is used, but can fail).
             if status.contains("Exited") || status.contains("Created") {
                 info!(container_id = %id, status = %status, "reaping stale container");
-                let _ = Command::new("podman").arg("rm").arg("-f").arg(id).status().await;
+                let _ = Command::new("podman")
+                    .arg("rm")
+                    .arg("-f")
+                    .arg(id)
+                    .status()
+                    .await;
             }
         }
         Ok(())

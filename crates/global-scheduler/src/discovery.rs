@@ -24,7 +24,7 @@ impl ChitchatDiscovery {
 
         let transport = chitchat::transport::UdpTransport;
         let chitchat_handle = chitchat::spawn_chitchat(config, vec![], &transport).await?;
-        
+
         Ok(Self { chitchat_handle })
     }
 
@@ -32,7 +32,7 @@ impl ChitchatDiscovery {
         let chitchat_arc = self.chitchat_handle.chitchat();
         let chitchat = chitchat_arc.lock().await;
         let mut heartbeats = Vec::new();
-        
+
         for chitchat_id in chitchat.node_states().keys() {
             if let Some(state) = chitchat.node_state(chitchat_id) {
                 if let Some(v) = state.get("node_heartbeat") {
@@ -46,7 +46,10 @@ impl ChitchatDiscovery {
     }
 }
 
-fn chitchat_id(node_id: String, gossip_advertise_addr: std::net::SocketAddr) -> chitchat::ChitchatId {
+fn chitchat_id(
+    node_id: String,
+    gossip_advertise_addr: std::net::SocketAddr,
+) -> chitchat::ChitchatId {
     chitchat::ChitchatId {
         node_id,
         generation_id: std::time::SystemTime::now()

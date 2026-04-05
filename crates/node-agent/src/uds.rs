@@ -4,7 +4,11 @@ use std::process::Command;
 use std::sync::Arc;
 
 use crate::aot_cache::AotCache;
-use crate::checkpoint::save_checkpoint;
+use crate::checkpoint::{
+    build_execution_plan, restore_checkpoint, save_checkpoint, save_checkpoint_with_progress,
+    PreemptionLevel, RestoreContext, ResumeStrategy,
+};
+use proto_definitions::gittins::CheckpointHandle;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,6 +20,7 @@ pub struct WorkerExecuteRequest {
     pub node_id: String,
     pub slice_id: String,
     pub timeout_secs: u64,
+    pub restore_context: Option<RestoreContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +29,7 @@ pub struct WorkerExecuteResponse {
     pub log_line: String,
     pub cache_path: Option<String>,
     pub checkpoint_path: Option<String>,
+    pub result_payload: Option<String>,
 }
 
 pub async fn start_worker_listener(socket_path: Arc<String>) -> anyhow::Result<()> {
@@ -77,6 +83,16 @@ async fn handle_connection(stream: UnixStream) -> anyhow::Result<()> {
             ),
             cache_path: None,
             checkpoint_path: None,
+            result_payload: Some(
+                serde_json::json!({
+                    "job_id": request.job_id,
+                    "node_id": request.node_id,
+                    "slice_id": request.slice_id,
+                    "status": "accepted",
+                    "restore_context": request.restore_context
+                })
+                .to_string(),
+            ),
         };
         writer
             .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
@@ -180,25 +196,91 @@ async fn handle_worker_connection(
     let mut lines = BufReader::new(reader).lines();
     while let Some(line) = lines.next_line().await? {
         let request: WorkerExecuteRequest = serde_json::from_str(&line)?;
+        let existing_checkpoint = CheckpointHandle {
+            job_id: request.job_id.clone(),
+            node_id: request.node_id.clone(),
+            checkpoint_path: format!("/tmp/zerotgpu/checkpoints/{}.ckpt", request.job_id),
+        };
+        let restored_meta = restore_checkpoint(&existing_checkpoint).ok();
+        let restore_context = request.restore_context.clone().or_else(|| {
+            restored_meta.as_ref().map(|meta| RestoreContext {
+                job_id: request.job_id.clone(),
+                node_id: request.node_id.clone(),
+                restored: true,
+                elapsed_secs: meta.elapsed_secs,
+                layer_index: meta.layer_index,
+                is_complete: meta.is_complete,
+                activation_ranges: vec![(meta.layer_index, meta.layer_index.saturating_add(1))],
+                kv_cache_pages: vec![format!("kv:{}:{}", request.job_id, meta.layer_index)],
+            })
+        });
         let mut cache = AotCache::default();
         let key_str = format!("{}-{}", request.job_id, worker_id);
-        let cache_artifact = cache.materialize_local_str(
-            &key_str,
-            format!("{uds_root}/aot-cache"),
-        );
-        let checkpoint = save_checkpoint(&request.job_id, &request.node_id);
+        let cache_artifact = cache.materialize_local_str(&key_str, format!("{uds_root}/aot-cache"));
+        let execution_plan =
+            build_execution_plan(Some(&existing_checkpoint), restore_context.as_ref());
+        let execution_mode = match execution_plan.strategy {
+            ResumeStrategy::FreshStart => "fresh",
+            ResumeStrategy::HotResume => "hot-resume",
+            ResumeStrategy::ReplayResume => "replay-resume",
+        };
+        let checkpoint = if let Some(context) = &restore_context {
+            save_checkpoint_with_progress(
+                &request.job_id,
+                &request.node_id,
+                context.elapsed_secs + 1.0,
+                execution_plan.next_layer_index,
+                PreemptionLevel::SafePoint,
+                true,
+            )
+        } else {
+            save_checkpoint(&request.job_id, &request.node_id)
+        };
         let response = WorkerExecuteResponse {
             accepted: true,
             log_line: format!(
-                "worker={} slice={} cuda={} cache={} checkpoint={}",
+                "worker={} slice={} cuda={} cache={} checkpoint={} restored={} mode={}",
                 worker_id,
                 slice_id,
                 cuda_visible_devices,
                 cache_artifact.storage_path,
-                checkpoint.checkpoint_path
+                checkpoint.checkpoint_path,
+                restore_context.is_some(),
+                execution_mode,
             ),
             cache_path: Some(cache_artifact.storage_path),
             checkpoint_path: Some(checkpoint.checkpoint_path),
+            result_payload: Some(
+                serde_json::json!({
+                    "job_id": request.job_id,
+                    "node_id": request.node_id,
+                    "slice_id": request.slice_id,
+                    "worker_id": worker_id,
+                    "cache_key": key_str,
+                    "restored_from_checkpoint": restore_context.is_some(),
+                    "restored_layer_index": restore_context.as_ref().map(|context| context.layer_index),
+                    "execution_mode": execution_mode,
+                    "resume_strategy": execution_plan.strategy,
+                    "restore_checkpoint_path": execution_plan.restore_checkpoint_path,
+                    "replay_from_layer": execution_plan.replay_from_layer,
+                    "recovered_kv_cache_pages": execution_plan.recovered_kv_cache_pages,
+                    "activation_ranges": execution_plan.activation_ranges,
+                    "message": if execution_mode == "fresh" {
+                        "worker execution completed"
+                    } else if execution_mode == "hot-resume" {
+                        "worker resumed from a complete checkpoint"
+                    } else {
+                        "worker resumed from a partial checkpoint and replayed execution"
+                    },
+                    "output": {
+                        "worker_id": worker_id,
+                        "slice_id": slice_id,
+                        "cuda_visible_devices": cuda_visible_devices,
+                        "next_layer_index": execution_plan.next_layer_index,
+                    }
+                })
+                .to_string(),
+            ),
         };
         writer
             .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
@@ -224,6 +306,7 @@ mod tests {
                 node_id: "node-1".into(),
                 slice_id: "node-1:3g.71gb:0".into(),
                 timeout_secs: 10,
+                restore_context: None,
             },
         )
         .await

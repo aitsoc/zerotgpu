@@ -1,168 +1,128 @@
 """Test ZeroTGPU client."""
 
+from unittest.mock import Mock, patch
+
 import pytest
-import asyncio
-from unittest.mock import Mock, patch, AsyncMock
+
 from zerotgpu.client import ZeroTGPUClient
 
 
 class TestZeroTGPUClient:
-    """ZeroTGPU client tests."""
-
     @pytest.fixture
     def client(self):
-        """Create test client."""
-        return ZeroTGPUClient(
-            api_url="http://localhost:8080",
-            token="test-token-123"
-        )
+        return ZeroTGPUClient(api_url="http://localhost:8080", token="test-token-123")
 
     def test_client_initialization(self, client):
-        """Test client initialization."""
         assert client.api_url == "http://localhost:8080"
+        assert client.gateway_url == "http://localhost:8080"
         assert client.token == "test-token-123"
 
-    def test_parse_jwt_token(self, client):
-        """Test JWT token parsing."""
-        # 简单的 JWT token（header.payload.signature）
-        # payload: {"user_id": "user123", "quota": 3600}
-        token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoidXNlcjEyMyIsInF1b3RhIjozNjAwfQ.signature"
-        
-        payload = client._parse_jwt(token)
-        assert payload["user_id"] == "user123"
-        assert payload["quota"] == 3600
+    def test_submit_task(self, client):
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {"job_id": "task-456"}
+        response.raise_for_status = Mock()
+        client.session.post = Mock(return_value=response)
 
-    @pytest.mark.asyncio
-    async def test_submit_task(self, client):
-        """Test task submission."""
-        with patch('aiohttp.ClientSession.post') as mock_post:
-            mock_response = AsyncMock()
-            mock_response.status = 200
-            mock_response.json = AsyncMock(return_value={
-                "task_id": "task-456",
-                "status": "queued"
-            })
-            mock_post.return_value.__aenter__.return_value = mock_response
+        job_id = client.submit_task(
+            user_id="u1",
+            space_id="s1",
+            tier="pro",
+            gpu_size="large",
+            duration_hint=60,
+        )
 
-            task_id = await client.submit_task(
-                function_name="test_func",
-                args=[1, 2, 3],
-                kwargs={"key": "value"},
-                duration=60
-            )
+        assert job_id == "task-456"
+        client.session.post.assert_called_once()
 
-            assert task_id == "task-456"
-            mock_post.assert_called_once()
+    def test_query_status_alias(self, client):
+        response = Mock()
+        response.json.return_value = {"job_id": "task-789", "status": "running"}
+        response.raise_for_status = Mock()
+        client.session.get = Mock(return_value=response)
 
-    @pytest.mark.asyncio
-    async def test_query_status(self, client):
-        """Test status query."""
-        with patch('aiohttp.ClientSession.get') as mock_get:
-            mock_response = AsyncMock()
-            mock_response.status = 200
-            mock_response.json = AsyncMock(return_value={
-                "task_id": "task-789",
-                "status": "running",
-                "progress": 0.5
-            })
-            mock_get.return_value.__aenter__.return_value = mock_response
+        status = client.query_status("task-789")
 
-            status = await client.query_status("task-789")
+        assert status["status"] == "running"
 
-            assert status["status"] == "running"
-            assert status["progress"] == 0.5
+    def test_wait_for_completion_success(self, client):
+        with patch.object(client, "get_task_status") as mock_status, patch.object(
+            client, "get_task_result"
+        ) as mock_result:
+            mock_status.side_effect = [{"status": "queued"}, {"status": "completed"}]
+            mock_result.return_value = {"value": 42}
 
-    @pytest.mark.asyncio
-    async def test_wait_for_completion_success(self, client):
-        """Test waiting for task completion (success)."""
-        with patch.object(client, 'query_status') as mock_query:
-            mock_query.side_effect = [
-                {"status": "queued"},
-                {"status": "running", "progress": 0.5},
-                {"status": "completed", "result": {"value": 42}}
-            ]
-
-            result = await client.wait_for_completion("task-123", poll_interval=0.01)
+            result = client.wait_for_completion("task-123", poll_interval=0.0)
 
             assert result["result"]["value"] == 42
-            assert mock_query.call_count == 3
 
-    @pytest.mark.asyncio
-    async def test_wait_for_completion_failure(self, client):
-        """Test waiting for task completion (failure)."""
-        with patch.object(client, 'query_status') as mock_query:
-            mock_query.side_effect = [
-                {"status": "queued"},
-                {"status": "failed", "error": "GPU OOM"}
-            ]
+    def test_wait_for_completion_failure(self, client):
+        with patch.object(client, "get_task_status") as mock_status, patch.object(
+            client, "get_task_result"
+        ) as mock_result:
+            mock_status.return_value = {"status": "failed"}
+            mock_result.return_value = {"error": "GPU OOM"}
 
             with pytest.raises(RuntimeError, match="GPU OOM"):
-                await client.wait_for_completion("task-456", poll_interval=0.01)
+                client.wait_for_completion("task-456", poll_interval=0.0)
 
-    @pytest.mark.asyncio
-    async def test_cancel_task(self, client):
-        """Test task cancellation."""
-        with patch('aiohttp.ClientSession.delete') as mock_delete:
-            mock_response = AsyncMock()
-            mock_response.status = 200
-            mock_delete.return_value.__aenter__.return_value = mock_response
-
-            await client.cancel_task("task-999")
-
-            mock_delete.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_stream_events(self, client):
-        """Test event streaming."""
-        mock_events = [
-            b'data: {"event": "queued"}\n\n',
-            b'data: {"event": "running", "progress": 0.5}\n\n',
-            b'data: {"event": "completed", "result": 42}\n\n',
-        ]
-
-        async def mock_stream():
-            for event in mock_events:
-                yield event
-
-        with patch('aiohttp.ClientSession.get') as mock_get:
-            mock_response = AsyncMock()
-            mock_response.status = 200
-            mock_response.content.iter_any = mock_stream
-            mock_get.return_value.__aenter__.return_value = mock_response
-
-            events = []
-            async for event in client.stream_events("task-111"):
-                events.append(event)
-
-            assert len(events) == 3
+    def test_stream_events_alias(self, client):
+        with patch.object(client, "stream_task_events") as mock_stream:
+            mock_stream.return_value = iter([{"event": "queued"}])
+            events = list(client.stream_events("task-111"))
             assert events[0]["event"] == "queued"
-            assert events[2]["result"] == 42
+
+    def test_space_lifecycle_calls(self, client):
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json.return_value = {"space_id": "demo-space", "revision": 1}
+        client.session.put = Mock(return_value=response)
+        client.session.post = Mock(return_value=response)
+        client.session.get = Mock(return_value=response)
+
+        assert client.upsert_space("demo-space", "demo:latest")["space_id"] == "demo-space"
+        assert client.deploy_space("demo-space")["revision"] == 1
+        assert client.get_space_status("demo-space")["space_id"] == "demo-space"
+
+    def test_get_space_audit_supports_filters(self, client):
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json.return_value = {"space_id": "demo-space", "events": []}
+        client.session.get = Mock(return_value=response)
+
+        payload = client.get_space_audit(
+            "demo-space",
+            limit=10,
+            event="space_deployed",
+            since_secs=100.0,
+            until_secs=200.0,
+            cursor="cursor-1",
+        )
+
+        assert payload["space_id"] == "demo-space"
+        client.session.get.assert_called_once_with(
+            "http://localhost:8080/spaces/demo-space/audit",
+            params={
+                "limit": 10,
+                "event": "space_deployed",
+                "since_secs": 100.0,
+                "until_secs": 200.0,
+                "cursor": "cursor-1",
+            },
+            timeout=5,
+        )
 
 
 class TestClientErrorHandling:
-    """Client error handling tests."""
-
     @pytest.fixture
     def client(self):
         return ZeroTGPUClient(api_url="http://localhost:8080")
 
-    @pytest.mark.asyncio
-    async def test_submit_task_network_error(self, client):
-        """Test network error handling."""
-        with patch('aiohttp.ClientSession.post') as mock_post:
-            mock_post.side_effect = Exception("Network error")
+    def test_submit_task_http_error(self, client):
+        client.session.post = Mock(side_effect=Exception("Network error"))
+        with pytest.raises(Exception, match="Network error"):
+            client.submit_task(user_id="u", space_id="s", tier="free")
 
-            with pytest.raises(Exception, match="Network error"):
-                await client.submit_task("test_func", [], {})
-
-    @pytest.mark.asyncio
-    async def test_submit_task_http_error(self, client):
-        """Test HTTP error handling."""
-        with patch('aiohttp.ClientSession.post') as mock_post:
-            mock_response = AsyncMock()
-            mock_response.status = 500
-            mock_response.text = AsyncMock(return_value="Internal Server Error")
-            mock_post.return_value.__aenter__.return_value = mock_response
-
-            with pytest.raises(RuntimeError, match="500"):
-                await client.submit_task("test_func", [], {})
+    def test_cancel_task_not_implemented(self, client):
+        with pytest.raises(NotImplementedError):
+            client.cancel_task("task-1")

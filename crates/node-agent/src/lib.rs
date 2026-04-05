@@ -5,6 +5,7 @@ pub mod container_runtime;
 pub mod heartbeat;
 pub mod http;
 pub mod image_manager;
+pub mod managed_worker_pool;
 pub mod mig;
 pub mod mig_controller;
 pub mod reaper;

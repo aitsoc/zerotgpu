@@ -1,1 +1,1 @@
-"""ZeroTGPU Python SDK 测试套件。"""
+"""ZeroTGPU Python SDK test suite."""

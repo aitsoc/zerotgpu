@@ -81,7 +81,12 @@ impl WorkerPool {
             tx.try_send(slot).expect("channel not full at init");
         }
 
-        Self { tx, rx, meta, drained_slices: std::collections::HashSet::new() }
+        Self {
+            tx,
+            rx,
+            meta,
+            drained_slices: std::collections::HashSet::new(),
+        }
     }
 
     /// Asynchronously acquire a free slot. Automatically .await when no slots available, no busy waiting.
@@ -104,8 +109,8 @@ impl WorkerPool {
     ) -> Option<SlotToken> {
         // Extract profile:index part from slice_id
         let key = slice_id
-            .splitn(2, ':')
-            .nth(1)
+            .split_once(':')
+            .map(|(_, suffix)| suffix)
             .unwrap_or(slice_id)
             .to_string();
         // Try to find matching slot in channel
@@ -163,7 +168,7 @@ impl WorkerPool {
         if !self.drained_slices.contains(slice_id) {
             return false;
         }
-        // If it's in the rx channel, it's idle. 
+        // If it's in the rx channel, it's idle.
         // This is tricky with async-channel, but for the manager's purpose,
         // we can check if it's currently available in the 'rx'.
         // Actually, let's just check if it's NOT in the running jobs.
@@ -210,14 +215,15 @@ impl WorkerPool {
     pub fn rebuild(&mut self, new_workers: Vec<Worker>) {
         let (tx, rx) = bounded(new_workers.len());
         let mut new_meta = HashMap::new();
-        
+
         for w in new_workers {
             let token = SlotToken {
                 worker_id: w.worker_id,
                 slice_id: w.slice_id.clone(),
                 socket_path: w.socket_path.clone(),
             };
-            tx.try_send(token).expect("rebuild channel capacity sufficient");
+            tx.try_send(token)
+                .expect("rebuild channel capacity sufficient");
             new_meta.insert(w.slice_id.clone(), w);
         }
 
@@ -270,13 +276,10 @@ mod tests {
         let returned_id = returned.worker_id;
         pool.release(returned);
 
-        let acquired_id = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle,
-        )
-        .await
-        .expect("timeout")
-        .expect("task panicked");
+        let acquired_id = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("timeout")
+            .expect("task panicked");
 
         assert_eq!(acquired_id, returned_id);
     }

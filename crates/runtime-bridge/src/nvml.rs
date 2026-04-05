@@ -73,9 +73,13 @@ mod nvml_impl {
                 utilization: util.gpu as f64 / 100.0,
                 memory_used_mb: mem.used / 1_048_576,
                 memory_total_mb: mem.total / 1_048_576,
-                temperature_c: device.temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu).ok(),
+                temperature_c: device
+                    .temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
+                    .ok(),
                 power_usage_w: device.power_usage().ok().map(|p| p / 1000), // mW to W
-                clock_mhz: device.clock_info(nvml_wrapper::enum_wrappers::device::Clock::Graphics).ok(),
+                clock_mhz: device
+                    .clock_info(nvml_wrapper::enum_wrappers::device::Clock::Graphics)
+                    .ok(),
             })
         }
 
@@ -129,7 +133,7 @@ mod nvml_impl {
 }
 
 #[cfg(feature = "gpu")]
-pub use nvml_impl::{NvmlHandle, MigDeviceInfo};
+pub use nvml_impl::{MigDeviceInfo, NvmlHandle};
 
 /// Sample **all** physical GPUs on this node and return aggregated statistics.
 ///
@@ -178,14 +182,18 @@ pub fn sample_all_gpus() -> Result<AggregatedGpuStats> {
         avg_utilization: total_util / n,
         min_utilization: if min_util == f64::MAX { 0.0 } else { min_util },
         avg_memory_used_mb: total_mem_used / sampled as u64,
-        min_memory_free_mb: if min_mem_free == u64::MAX { 0 } else { min_mem_free },
+        min_memory_free_mb: if min_mem_free == u64::MAX {
+            0
+        } else {
+            min_mem_free
+        },
         avg_temperature_c: (total_temp / sampled as u64) as u32,
         avg_power_w: (total_power / sampled as u64) as u32,
         gpu_count: sampled,
     })
 }
 
-// ── Stub for non-GPU environments (CI / Dev Machines) ────────────────────────────────────────    
+// ── Stub for non-GPU environments (CI / Dev Machines) ────────────────────────────────────────
 
 #[cfg(not(feature = "gpu"))]
 pub struct NvmlHandle;
@@ -251,9 +259,7 @@ pub fn enumerate_mig_slices() -> Result<Vec<MigSlotInfo>> {
     if !handle.is_mig_enabled(0).unwrap_or(false) {
         return Ok(vec![]);
     }
-    let output = std::process::Command::new("nvidia-smi")
-        .arg("-L")
-        .output();
+    let output = std::process::Command::new("nvidia-smi").arg("-L").output();
     match output {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -272,9 +278,7 @@ pub fn enumerate_mig_slices() -> Result<Vec<MigSlotInfo>> {
 /// ```
 fn parse_mig_uuids(text: &str) -> Result<Vec<MigSlotInfo>> {
     // Match: profile (e.g. 3g.71gb), index (Device N), UUID
-    let re = regex::Regex::new(
-        r"MIG\s+([\w.]+)\s+Device\s+(\d+)[^(]*\(UUID:\s*(MIG-[^)]+)\)",
-    )?;
+    let re = regex::Regex::new(r"MIG\s+([\w.]+)\s+Device\s+(\d+)[^(]*\(UUID:\s*(MIG-[^)]+)\)")?;
     let mut slots = Vec::new();
     for cap in re.captures_iter(text) {
         slots.push(MigSlotInfo {
@@ -342,18 +346,21 @@ mod tests {
     fn aggregate(stats: &[GpuStats]) -> AggregatedGpuStats {
         let n = stats.len() as f64;
         let total_util: f64 = stats.iter().map(|s| s.utilization).sum();
-        let min_util = stats
-            .iter()
-            .map(|s| s.utilization)
-            .fold(f64::MAX, f64::min);
+        let min_util = stats.iter().map(|s| s.utilization).fold(f64::MAX, f64::min);
         let total_mem_used: u64 = stats.iter().map(|s| s.memory_used_mb).sum();
         let min_mem_free = stats
             .iter()
             .map(|s| s.memory_total_mb.saturating_sub(s.memory_used_mb))
             .min()
             .unwrap_or(0);
-        let total_temp: u64 = stats.iter().map(|s| s.temperature_c.unwrap_or(0) as u64).sum();
-        let total_power: u64 = stats.iter().map(|s| s.power_usage_w.unwrap_or(0) as u64).sum();
+        let total_temp: u64 = stats
+            .iter()
+            .map(|s| s.temperature_c.unwrap_or(0) as u64)
+            .sum();
+        let total_power: u64 = stats
+            .iter()
+            .map(|s| s.power_usage_w.unwrap_or(0) as u64)
+            .sum();
         AggregatedGpuStats {
             avg_utilization: total_util / n,
             min_utilization: if min_util == f64::MAX { 0.0 } else { min_util },

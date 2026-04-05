@@ -11,6 +11,7 @@ async-trait.workspace = true
 dashmap.workspace = true
 chitchat.workspace = true
 d-engine.workspace = true
+futures.workspace = true
 openraft.workspace = true
 tikv-client.workspace = true
 gittins-engine = { path = "../gittins-engine" }

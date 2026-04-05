@@ -6,8 +6,8 @@ use axum::{
 use tokio::sync::Mutex;
 
 use crate::heartbeat::build_heartbeat;
-use crate::worker_supervisor::WorkerExitReason;
 use crate::worker_pool::WorkerPool;
+use crate::worker_supervisor::WorkerExitReason;
 use crate::worker_supervisor::WorkerSupervisor;
 use shared_utils::config::NodeAgentConfig;
 

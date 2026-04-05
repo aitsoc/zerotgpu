@@ -4,10 +4,10 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use crate::mig::{apply_mig_layout, MigLayout, ReconfigRateLimiter};
+use crate::worker_pool::WorkerPool;
 use proto_definitions::scheduler::scheduler_control_client::SchedulerControlClient;
 use proto_definitions::scheduler::GetClusterStatusRequest;
-use crate::worker_pool::WorkerPool;
-use crate::mig::{MigLayout, ReconfigRateLimiter, apply_mig_layout};
 
 pub struct MigController {
     pool: Arc<Mutex<WorkerPool>>,
@@ -46,8 +46,12 @@ impl MigController {
 
     async fn rebalance_if_needed(&self) -> Result<()> {
         // 1. Get cluster status from scheduler
-        let mut client = SchedulerControlClient::connect(self.scheduler_endpoint.as_str().to_string()).await?;
-        let status = client.get_cluster_status(GetClusterStatusRequest {}).await?.into_inner();
+        let mut client =
+            SchedulerControlClient::connect(self.scheduler_endpoint.as_str().to_string()).await?;
+        let status = client
+            .get_cluster_status(GetClusterStatusRequest {})
+            .await?
+            .into_inner();
 
         let self_node_id = std::env::var("NODE_ID").unwrap_or_else(|_| "node-local".to_string());
         let xlarge_free = status
@@ -60,7 +64,7 @@ impl MigController {
         // 2. Evaluate if reconfiguration is recommended
         let next_layout = {
             let layout = self.layout.lock().await;
-            
+
             let total_xlarge = layout.xlarge_slices as u32;
             let active_xlarge = total_xlarge.saturating_sub(xlarge_free);
 
@@ -132,7 +136,7 @@ impl MigController {
             } else {
                 "7g.141gb"
             };
-            
+
             let slice_id = format!("{}:{}", profile, idx);
             new_workers.push(crate::worker_pool::Worker {
                 worker_id: idx,

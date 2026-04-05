@@ -103,10 +103,17 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_endpoint_exposes_scheduler_metrics() {
-        let scheduler = Arc::new(GlobalScheduler::new(
-            MockClock::default(),
-            SchedulerConfig { state_backend: shared_utils::config::StateBackend::InMemory, ..Default::default() },
-        ).await.unwrap());
+        let scheduler = Arc::new(
+            GlobalScheduler::new(
+                MockClock::default(),
+                SchedulerConfig {
+                    state_backend: shared_utils::config::StateBackend::InMemory,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
         let app = app(AppState { scheduler });
         let response = app
             .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())

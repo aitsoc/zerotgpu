@@ -16,11 +16,9 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, Env
 ///   RUST_LOG_FORMAT   — "json" (default) or "text"
 ///   OTEL_EXPORTER_OTLP_ENDPOINT — OTLP endpoint (enables OTel when set, P3)
 pub fn init(service_name: &str) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let format = std::env::var("RUST_LOG_FORMAT")
-        .unwrap_or_else(|_| "json".into());
+    let format = std::env::var("RUST_LOG_FORMAT").unwrap_or_else(|_| "json".into());
 
     // Write service_name to fixed field in every log line
     let service_name = service_name.to_string();

@@ -186,8 +186,8 @@ impl L2Cache {
 #[cfg(feature = "s3")]
 mod l3_impl {
     use super::*;
-    use aws_sdk_s3::Client as S3Client;
     use aws_sdk_s3::primitives::ByteStream;
+    use aws_sdk_s3::Client as S3Client;
 
     pub struct L3Cache {
         client: S3Client,
@@ -197,7 +197,7 @@ mod l3_impl {
 
     impl L3Cache {
         pub async fn new(bucket: String, prefix: String) -> anyhow::Result<Self> {
-            let config = aws_config::load_from_env().await;
+            let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
             let client = S3Client::new(&config);
             Ok(Self {
                 client,
@@ -248,36 +248,6 @@ mod l3_impl {
             Ok(())
         }
 
-        pub async fn delete(&self, key: &CacheKey) -> anyhow::Result<()> {
-            let s3_key = self.s3_key(key);
-            self.client
-                .delete_object()
-                .bucket(&self.bucket)
-                .key(&s3_key)
-                .send()
-                .await?;
-            Ok(())
-        }
-
-        pub async fn list_keys(&self, max_keys: i32) -> anyhow::Result<Vec<String>> {
-            let output = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(&self.prefix)
-                .max_keys(max_keys)
-                .send()
-                .await?;
-
-            let keys = output
-                .contents()
-                .iter()
-                .filter_map(|obj| obj.key())
-                .map(|k| k.to_string())
-                .collect();
-
-            Ok(keys)
-        }
     }
 }
 
@@ -290,7 +260,6 @@ mod l3_impl {
 
     pub struct L3Cache;
 
-    #[allow(dead_code)]
     impl L3Cache {
         pub async fn new(_bucket: String, _prefix: String) -> anyhow::Result<Self> {
             Ok(Self)
@@ -302,14 +271,6 @@ mod l3_impl {
 
         pub async fn put(&self, _key: &CacheKey, _content: &[u8]) -> anyhow::Result<()> {
             Ok(())
-        }
-
-        pub async fn delete(&self, _key: &CacheKey) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        pub async fn list_keys(&self, _max_keys: i32) -> anyhow::Result<Vec<String>> {
-            Ok(vec![])
         }
     }
 }
@@ -442,13 +403,7 @@ mod tests {
     use super::*;
 
     fn test_key(suffix: &str) -> CacheKey {
-        CacheKey::new(
-            &format!("model-{suffix}"),
-            "2.3.0",
-            "12.1",
-            "h200",
-            "fp16",
-        )
+        CacheKey::new(&format!("model-{suffix}"), "2.3.0", "12.1", "h200", "fp16")
     }
 
     #[test]
@@ -495,7 +450,7 @@ mod tests {
 
         cache.materialize_local(&k1, b"aaaaaaaaaaaaaaaaaaa"); // 19 bytes
         cache.materialize_local(&k2, b"bbbbbbbbbbbbbbbbbbb"); // 19 bytes
-        // Third one triggers eviction (19+19+19 > 50)
+                                                              // Third one triggers eviction (19+19+19 > 50)
         cache.materialize_local(&k3, b"ccccccccccccccccccc"); // 19 bytes
 
         // k1 should be evicted (oldest)

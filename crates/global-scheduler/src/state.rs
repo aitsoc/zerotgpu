@@ -207,12 +207,17 @@ impl InMemoryStateStore {
     }
 
     fn node_order_key(node: &NodeState, size: &GpuSize) -> (u8, u32, u32, u32, u64) {
-        let health_rank =
-            match Self::health_for(node.last_heartbeat_secs, node.worker_pool_health, node.is_healthy).as_str() {
-                "healthy" => 3,
-                "degraded" => 2,
-                _ => 1,
-            };
+        let health_rank = match Self::health_for(
+            node.last_heartbeat_secs,
+            node.worker_pool_health,
+            node.is_healthy,
+        )
+        .as_str()
+        {
+            "healthy" => 3,
+            "degraded" => 2,
+            _ => 1,
+        };
         let size_free = match size {
             GpuSize::Large => node.large_free,
             GpuSize::XLarge => node.xlarge_free,
@@ -238,7 +243,13 @@ impl InMemoryStateStore {
                 if !node.is_healthy {
                     return false;
                 }
-                match Self::health_for(node.last_heartbeat_secs, node.worker_pool_health, node.is_healthy).as_str() {
+                match Self::health_for(
+                    node.last_heartbeat_secs,
+                    node.worker_pool_health,
+                    node.is_healthy,
+                )
+                .as_str()
+                {
                     "healthy" => true,
                     "degraded" => allow_degraded,
                     _ => false,
@@ -391,6 +402,12 @@ pub struct TiKVStateStore {
 }
 
 impl TiKVStateStore {
+    // ✅ P0-2: TiKV Timeout and Retry Constants
+    const OPERATION_TIMEOUT_SECS: u64 = 5;
+    const MAX_RETRIES: u32 = 3;
+    const INITIAL_BACKOFF_MS: u64 = 50;
+    const MAX_BACKOFF_MS: u64 = 5000;
+
     pub async fn connect(pd_endpoints: Vec<String>, prefix: String) -> anyhow::Result<Self> {
         let client = RawClient::new(pd_endpoints).await?;
         Ok(Self {
@@ -410,6 +427,78 @@ impl TiKVStateStore {
     fn fallback_node() -> NodeState {
         InMemoryStateStore::fallback_node()
     }
+
+    // ✅ P0-2: Add Timeout Wrapper
+    async fn with_timeout<F, T>(&self, f: F) -> anyhow::Result<T>
+    where
+        F: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(Self::OPERATION_TIMEOUT_SECS),
+            f,
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "TiKV operation timeout after {:?}s",
+                Self::OPERATION_TIMEOUT_SECS
+            )
+        })?
+    }
+
+    //✅ P0-2: Added retry wrapper with exponential backoff.
+    async fn retry_with_backoff<F, Fut, T>(&self, mut f: F) -> anyhow::Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        let mut backoff_ms = Self::INITIAL_BACKOFF_MS;
+
+        for attempt in 0..Self::MAX_RETRIES {
+            match self.with_timeout(f()).await {
+                Ok(result) => {
+                    if attempt > 0 {
+                        tracing::info!("TiKV operation succeeded after {} retries", attempt);
+                    }
+                    return Ok(result);
+                }
+                Err(e) if attempt < Self::MAX_RETRIES - 1 => {
+                    tracing::warn!(
+                        "TiKV operation failed (attempt {}/{}): {}, retrying in {}ms",
+                        attempt + 1,
+                        Self::MAX_RETRIES,
+                        e,
+                        backoff_ms
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms as f64 * 1.5) as u64;
+                    backoff_ms = backoff_ms.min(Self::MAX_BACKOFF_MS);
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "TiKV operation failed after {} retries: {}",
+                        Self::MAX_RETRIES,
+                        e
+                    );
+                    return Err(e);
+                }
+            }
+        }
+
+        unreachable!()
+    }
+
+    // ✅ P0-2: Health Check
+    pub async fn health_check(&self) -> anyhow::Result<()> {
+        self.with_timeout(async {
+            self.client
+                .get("tikv_health_check_key".to_string())
+                .await
+                .map_err(|e| anyhow::anyhow!("Health check failed: {}", e))?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -417,14 +506,44 @@ impl SchedulerStateStore for TiKVStateStore {
     async fn upsert_node(&self, heartbeat: NodeHeartbeat) -> anyhow::Result<()> {
         let key = self.node_key(&heartbeat.node_id);
         let value = serde_json::to_vec(&heartbeat)?;
-        self.client.put(key, value).await?;
+
+        // ✅P0-2: Using a Retry Wrapper
+        self.retry_with_backoff(|| {
+            let client = self.client.clone();
+            let key = key.clone();
+            let value = value.clone();
+            async move {
+                client
+                    .put(key, value)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("TiKV put failed: {}", e))
+            }
+        })
+        .await?;
+
+        tracing::debug!(node_id = %heartbeat.node_id, "Node upserted successfully");
         Ok(())
     }
 
     async fn upsert_job(&self, job: &JobMeta) -> anyhow::Result<()> {
         let key = self.job_key(&job.job_id);
         let value = serde_json::to_vec(&PersistedJob::from(job))?;
-        self.client.put(key, value).await?;
+
+        // P0-2: use the retry wrapper for persistence updates.
+        self.retry_with_backoff(|| {
+            let client = self.client.clone();
+            let key = key.clone();
+            let value = value.clone();
+            async move {
+                client
+                    .put(key, value)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("TiKV put failed: {}", e))
+            }
+        })
+        .await?;
+
+        tracing::debug!(job_id = %job.job_id, "Job upserted successfully");
         Ok(())
     }
 
@@ -438,33 +557,73 @@ impl SchedulerStateStore for TiKVStateStore {
         dispatch_mode: Option<String>,
     ) -> anyhow::Result<()> {
         let key = self.job_key(job_id);
-        if let Some(data) = self.client.get(key.clone()).await? {
-            let mut job: PersistedJob = serde_json::from_slice(&data)?;
-            job.status = status;
-            if let Some(nid) = node_id {
-                job.node_id = Some(nid);
+        let status = status.clone();
+        let node_id = node_id.clone();
+        let slice_id = slice_id.clone();
+        let dispatch_mode = dispatch_mode.clone();
+
+        // P0-2: use the retry wrapper for read-modify-write flows.
+        self.retry_with_backoff(|| {
+            let client = self.client.clone();
+            let key = key.clone();
+            let status = status.clone();
+            let node_id = node_id.clone();
+            let slice_id = slice_id.clone();
+            let dispatch_mode = dispatch_mode.clone();
+            async move {
+                if let Some(data) = client
+                    .get(key.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("TiKV get failed: {}", e))?
+                {
+                    let mut job: PersistedJob = serde_json::from_slice(&data)?;
+                    job.status = status;
+                    if let Some(nid) = node_id {
+                        job.node_id = Some(nid);
+                    }
+                    if let Some(sid) = slice_id {
+                        job.slice_id = Some(sid);
+                    }
+                    if let Some(secs) = actual_secs {
+                        job.actual_secs = Some(secs);
+                    }
+                    if let Some(mode) = dispatch_mode {
+                        job.dispatch_mode = Some(mode);
+                    }
+                    client
+                        .put(key, serde_json::to_vec(&job)?)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("TiKV put failed: {}", e))?;
+                }
+                Ok(())
             }
-            if let Some(sid) = slice_id {
-                job.slice_id = Some(sid);
-            }
-            if let Some(secs) = actual_secs {
-                job.actual_secs = Some(secs);
-            }
-            if let Some(mode) = dispatch_mode {
-                job.dispatch_mode = Some(mode);
-            }
-            self.client.put(key, serde_json::to_vec(&job)?).await?;
-        }
+        })
+        .await?;
+
+        tracing::debug!(job_id = %job_id, status = ?status, "Job status updated");
         Ok(())
     }
 
     async fn get_job_status(&self, job_id: &str) -> anyhow::Result<Option<PersistedJob>> {
         let key = self.job_key(job_id);
-        if let Some(data) = self.client.get(key).await? {
-            Ok(Some(serde_json::from_slice(&data)?))
-        } else {
-            Ok(None)
-        }
+
+        // P0-2: use the retry wrapper for reads.
+        self.retry_with_backoff(|| {
+            let client = self.client.clone();
+            let key = key.clone();
+            async move {
+                if let Some(data) = client
+                    .get(key)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("TiKV get failed: {}", e))?
+                {
+                    Ok(Some(serde_json::from_slice(&data)?))
+                } else {
+                    Ok(None)
+                }
+            }
+        })
+        .await
     }
 
     async fn best_node_for(
@@ -473,7 +632,7 @@ impl SchedulerStateStore for TiKVStateStore {
         allow_degraded: bool,
     ) -> anyhow::Result<SlotLease> {
         let prefix = format!("{}:nodes:", self.prefix);
-        let kvs = self.client.scan(prefix.clone().. , 100).await?;
+        let kvs = self.client.scan(prefix.clone().., 100).await?;
         let mut nodes = Vec::new();
         for kv in kvs {
             if let Ok(heartbeat) = serde_json::from_slice::<NodeHeartbeat>(kv.value()) {
@@ -495,7 +654,7 @@ impl SchedulerStateStore for TiKVStateStore {
 
     async fn cluster_load(&self) -> anyhow::Result<f64> {
         let prefix = format!("{}:nodes:", self.prefix);
-        let kvs = self.client.scan(prefix.clone().. , 100).await?;
+        let kvs = self.client.scan(prefix.clone().., 100).await?;
         if kvs.is_empty() {
             return Ok(0.3);
         }
@@ -507,12 +666,16 @@ impl SchedulerStateStore for TiKVStateStore {
                 count += 1;
             }
         }
-        Ok(if count == 0 { 0.3 } else { total / count as f64 })
+        Ok(if count == 0 {
+            0.3
+        } else {
+            total / count as f64
+        })
     }
 
     async fn capacity_summary(&self) -> anyhow::Result<CapacitySummary> {
         let prefix = format!("{}:nodes:", self.prefix);
-        let kvs = self.client.scan(prefix.clone().. , 100).await?;
+        let kvs = self.client.scan(prefix.clone().., 100).await?;
         let mut active_nodes = 0;
         let mut free_large = 0;
         let mut free_xlarge = 0;
@@ -550,7 +713,7 @@ impl SchedulerStateStore for TiKVStateStore {
 
     async fn node_summaries(&self) -> anyhow::Result<Vec<NodeSummary>> {
         let prefix = format!("{}:nodes:", self.prefix);
-        let kvs = self.client.scan(prefix.clone().. , 100).await?;
+        let kvs = self.client.scan(prefix.clone().., 100).await?;
         let mut summaries = Vec::new();
         for kv in kvs {
             if let Ok(heartbeat) = serde_json::from_slice::<NodeHeartbeat>(kv.value()) {
@@ -585,18 +748,23 @@ impl SchedulerStateStore for TiKVStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gittins_engine::JobMetaInput;
 
     #[tokio::test]
     async fn in_memory_job_status_lifecycle_roundtrip() {
         let store = InMemoryStateStore::default();
         let clock = gittins_engine::MockClock::default();
         let job = JobMeta::new(
-            "user",
-            "space",
-            gittins_engine::UserTier::Pro,
-            gittins_engine::GpuSize::Large,
-            10.0,
-            "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new(),
+            JobMetaInput {
+                user_id: "user".into(),
+                space_id: "space".into(),
+                tier: gittins_engine::UserTier::Pro,
+                size: gittins_engine::GpuSize::Large,
+                hint: 10.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
+            },
             &clock,
         );
         store.upsert_job(&job).await.unwrap();
@@ -629,12 +797,16 @@ mod tests {
             .unwrap();
         let clock = gittins_engine::MockClock::default();
         let job = JobMeta::new(
-            "user-etcd",
-            "space-etcd",
-            gittins_engine::UserTier::Pro,
-            gittins_engine::GpuSize::Large,
-            10.0,
-            "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new(),
+            JobMetaInput {
+                user_id: "user-etcd".into(),
+                space_id: "space-etcd".into(),
+                tier: gittins_engine::UserTier::Pro,
+                size: gittins_engine::GpuSize::Large,
+                hint: 10.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
+            },
             &clock,
         );
         store.upsert_job(&job).await.unwrap();
@@ -651,32 +823,44 @@ mod tests {
         let store = InMemoryStateStore::default();
         let clock = gittins_engine::MockClock::default();
         let mut normal = PersistedJob::from(&JobMeta::new(
-            "user-a",
-            "space-a",
-            gittins_engine::UserTier::Pro,
-            gittins_engine::GpuSize::Large,
-            10.0,
-            "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new(),
+            JobMetaInput {
+                user_id: "user-a".into(),
+                space_id: "space-a".into(),
+                tier: gittins_engine::UserTier::Pro,
+                size: gittins_engine::GpuSize::Large,
+                hint: 10.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
+            },
             &clock,
         ));
         normal.dispatch_mode = Some("normal".into());
         let mut degraded = PersistedJob::from(&JobMeta::new(
-            "user-b",
-            "space-b",
-            gittins_engine::UserTier::Pro,
-            gittins_engine::GpuSize::Large,
-            10.0,
-            "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new(),
+            JobMetaInput {
+                user_id: "user-b".into(),
+                space_id: "space-b".into(),
+                tier: gittins_engine::UserTier::Pro,
+                size: gittins_engine::GpuSize::Large,
+                hint: 10.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
+            },
             &clock,
         ));
         degraded.dispatch_mode = Some("degraded_fallback".into());
         let mut fallback = PersistedJob::from(&JobMeta::new(
-            "user-c",
-            "space-c",
-            gittins_engine::UserTier::Pro,
-            gittins_engine::GpuSize::Large,
-            10.0,
-            "image".into(), std::collections::HashMap::new(), std::collections::HashMap::new(),
+            JobMetaInput {
+                user_id: "user-c".into(),
+                space_id: "space-c".into(),
+                tier: gittins_engine::UserTier::Pro,
+                size: gittins_engine::GpuSize::Large,
+                hint: 10.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
+            },
             &clock,
         ));
         fallback.dispatch_mode = Some("fallback".into());
@@ -710,8 +894,11 @@ mod tests {
                 last_heartbeat_secs: now - 60.0,
                 worker_pool_health: 32,
                 running_jobs: 0,
-                avg_utilization: 0.1, min_utilization: 0.05,
-                avg_gpu_temp: 60, avg_gpu_power: 200, is_healthy: true,
+                avg_utilization: 0.1,
+                min_utilization: 0.05,
+                avg_gpu_temp: 60,
+                avg_gpu_power: 200,
+                is_healthy: true,
             },
         );
         store.nodes.write().await.insert(
@@ -725,8 +912,11 @@ mod tests {
                 last_heartbeat_secs: now,
                 worker_pool_health: 0,
                 running_jobs: 7,
-                avg_utilization: 0.2, min_utilization: 0.1,
-                avg_gpu_temp: 65, avg_gpu_power: 220, is_healthy: true,
+                avg_utilization: 0.2,
+                min_utilization: 0.1,
+                avg_gpu_temp: 65,
+                avg_gpu_power: 220,
+                is_healthy: true,
             },
         );
         store.nodes.write().await.insert(
@@ -740,8 +930,11 @@ mod tests {
                 last_heartbeat_secs: now,
                 worker_pool_health: 4,
                 running_jobs: 2,
-                avg_utilization: 0.3, min_utilization: 0.2,
-                avg_gpu_temp: 70, avg_gpu_power: 250, is_healthy: true,
+                avg_utilization: 0.3,
+                min_utilization: 0.2,
+                avg_gpu_temp: 70,
+                avg_gpu_power: 250,
+                is_healthy: true,
             },
         );
 
@@ -767,8 +960,11 @@ mod tests {
                 last_heartbeat_secs: now,
                 worker_pool_health: 0,
                 running_jobs: 7,
-                avg_utilization: 0.9, min_utilization: 0.8,
-                avg_gpu_temp: 80, avg_gpu_power: 350, is_healthy: true,
+                avg_utilization: 0.9,
+                min_utilization: 0.8,
+                avg_gpu_temp: 80,
+                avg_gpu_power: 350,
+                is_healthy: true,
             },
         );
         store.nodes.write().await.insert(
@@ -782,8 +978,11 @@ mod tests {
                 last_heartbeat_secs: now,
                 worker_pool_health: 0,
                 running_jobs: 7,
-                avg_utilization: 0.6, min_utilization: 0.5,
-                avg_gpu_temp: 75, avg_gpu_power: 300, is_healthy: true,
+                avg_utilization: 0.6,
+                min_utilization: 0.5,
+                avg_gpu_temp: 75,
+                avg_gpu_power: 300,
+                is_healthy: true,
             },
         );
 
@@ -809,8 +1008,11 @@ mod tests {
                 last_heartbeat_secs: now,
                 worker_pool_health: 0,
                 running_jobs: 7,
-                avg_utilization: 0.9, min_utilization: 0.8,
-                avg_gpu_temp: 82, avg_gpu_power: 360, is_healthy: true,
+                avg_utilization: 0.9,
+                min_utilization: 0.8,
+                avg_gpu_temp: 82,
+                avg_gpu_power: 360,
+                is_healthy: true,
             },
         );
         store.nodes.write().await.insert(
@@ -824,8 +1026,11 @@ mod tests {
                 last_heartbeat_secs: now,
                 worker_pool_health: 0,
                 running_jobs: 7,
-                avg_utilization: 0.6, min_utilization: 0.5,
-                avg_gpu_temp: 76, avg_gpu_power: 310, is_healthy: true,
+                avg_utilization: 0.6,
+                min_utilization: 0.5,
+                avg_gpu_temp: 76,
+                avg_gpu_power: 310,
+                is_healthy: true,
             },
         );
 
@@ -856,17 +1061,22 @@ mod tests {
                 min_utilization: 0.0,
                 avg_gpu_temp: 0,
                 avg_gpu_power: 0,
-                is_healthy: false,  // NVML circuit-breaker fired
+                is_healthy: false, // NVML circuit-breaker fired
             },
         );
         // Regardless of allow_degraded=true, this node must be skipped.
         let lease = store.best_node_for(&GpuSize::Large, true).await.unwrap();
-        assert_eq!(lease.node_id, "fallback-node",
-            "unhealthy node must never be selected, even with allow_degraded=true");
+        assert_eq!(
+            lease.node_id, "fallback-node",
+            "unhealthy node must never be selected, even with allow_degraded=true"
+        );
 
         // health string must be 'unhealthy'
         let summaries = store.node_summaries().await.unwrap();
-        let summary = summaries.iter().find(|s| s.node_id == "node-nvml-fail").unwrap();
+        let summary = summaries
+            .iter()
+            .find(|s| s.node_id == "node-nvml-fail")
+            .unwrap();
         assert_eq!(summary.health, "unhealthy");
         assert!(!summary.is_healthy);
     }

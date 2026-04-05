@@ -6,13 +6,17 @@ Worker process that receives tasks via UDS and executes PyTorch inference.
 """
 
 import argparse
+import importlib
 import json
 import os
 import socket
 import sys
+import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+
+from model_adapter import BaseModelAdapter, EchoModelAdapter
 
 
 class PythonWorker:
@@ -40,18 +44,24 @@ class PythonWorker:
         
         # Set CUDA environment variables
         os.environ["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
-        
+
         # Preemption flag
         self.preempt_flag = False
+        self.restore_plan = self._load_restore_plan()
+        self.model_adapter = self._load_model_adapter()
+        self.model_state = self.model_adapter.restore(self.restore_plan or {})
         
         print(f"[Worker {worker_id}] Initialized")
         print(f"  Slice ID: {slice_id}")
         print(f"  Socket: {socket_path}")
         print(f"  CUDA Devices: {cuda_visible_devices}")
+        if self.restore_plan is not None:
+            print(f"  Restore Strategy: {self.restore_plan.get('strategy', 'unknown')}")
+        print(f"  Model Adapter: {self.model_adapter.__class__.__name__}")
     
     def run(self):
         """Main loop: listen on UDS and handle tasks"""
-        # 创建 UDS socket
+        # Create the UDS socket.
         if os.path.exists(self.socket_path):
             os.remove(self.socket_path)
         
@@ -77,8 +87,8 @@ class PythonWorker:
                 os.remove(self.socket_path)
     
     def handle_connection(self, conn: socket.socket):
-        """处理单个连接"""
-        # 接收请求（JSON）
+        """Handle a single UDS connection."""
+        # Receive the newline-delimited JSON request.
         data = b""
         while True:
             chunk = conn.recv(4096)
@@ -101,31 +111,228 @@ class PythonWorker:
             conn.sendall(json.dumps(error_response).encode("utf-8") + b"\n")
             return
         
-        # 处理请求
+        # Process the request.
         response = self.process_request(request)
-        
-        # 发送响应
+
+        # Return the response.
         conn.sendall(json.dumps(response).encode("utf-8") + b"\n")
+
+    def _load_restore_plan(self) -> Optional[Dict[str, Any]]:
+        """Load the runtime restore manifest or synthesize one from env vars."""
+        manifest_path = os.environ.get("ZEROTGPU_RESTORE_MANIFEST")
+        if manifest_path:
+            path = Path(manifest_path)
+            if path.exists():
+                with path.open("r", encoding="utf-8") as handle:
+                    plan = json.load(handle)
+                plan["manifest_path"] = str(path)
+                return self._merge_checkpoint_payload(plan)
+
+        strategy = os.environ.get("ZEROTGPU_RESTORE_STRATEGY")
+        checkpoint_path = os.environ.get("ZEROTGPU_RESTORE_CHECKPOINT_PATH")
+        replay_from_layer = os.environ.get("ZEROTGPU_REPLAY_FROM_LAYER")
+        if not any([strategy, checkpoint_path, replay_from_layer]):
+            return None
+
+        return self._merge_checkpoint_payload({
+            "strategy": strategy or "fresh_start",
+            "restore_checkpoint_path": checkpoint_path,
+            "replay_from_layer": int(replay_from_layer or "0"),
+            "next_layer_index": int(replay_from_layer or "0"),
+            "recovered_kv_cache_pages": [],
+            "activation_ranges": [],
+        })
+
+    def _merge_checkpoint_payload(self, plan: Dict[str, Any]) -> Dict[str, Any]:
+        """Merge checkpoint payload data into the restore plan when available."""
+        checkpoint_path = plan.get("restore_checkpoint_path")
+        if not checkpoint_path:
+            return plan
+
+        path = Path(checkpoint_path)
+        if not path.exists():
+            plan["checkpoint_payload_loaded"] = False
+            return plan
+
+        with path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+
+        plan["checkpoint_payload_loaded"] = True
+        plan["checkpoint_payload_path"] = str(path)
+        plan["checkpoint_elapsed_secs"] = payload.get("elapsed_secs")
+        plan["checkpoint_layer_index"] = payload.get("layer_index")
+        plan["checkpoint_complete"] = payload.get("is_complete", False)
+        plan["recovered_kv_cache_pages"] = payload.get("kv_cache_pages", [])
+        plan["activation_ranges"] = payload.get("activation_ranges", [])
+        if "next_layer_index" not in plan:
+            layer_index = int(payload.get("layer_index", 0))
+            plan["next_layer_index"] = layer_index + 1
+        if "replay_from_layer" not in plan:
+            plan["replay_from_layer"] = int(payload.get("layer_index", 0))
+        return plan
+
+    def _load_model_adapter(self) -> BaseModelAdapter:
+        """Load a pluggable model adapter from the environment."""
+        adapter_spec = os.environ.get("ZEROTGPU_MODEL_ADAPTER", "").strip()
+        if not adapter_spec:
+            return EchoModelAdapter()
+
+        module_name, _, attribute = adapter_spec.partition(":")
+        if not module_name or not attribute:
+            raise ValueError(
+                "ZEROTGPU_MODEL_ADAPTER must use the format 'module_path:factory_or_class'"
+            )
+        module = importlib.import_module(module_name)
+        factory = getattr(module, attribute)
+        adapter = factory() if callable(factory) else factory
+        if not isinstance(adapter, BaseModelAdapter):
+            raise TypeError("loaded model adapter must inherit from BaseModelAdapter")
+        return adapter
+
+    def _build_restore_events(self) -> list[Dict[str, str]]:
+        """Describe how the worker will resume execution from the restore plan."""
+        if self.restore_plan is None:
+            return []
+
+        strategy = self.restore_plan.get("strategy", "fresh_start")
+        checkpoint_path = self.restore_plan.get("restore_checkpoint_path")
+        replay_from_layer = self.restore_plan.get("replay_from_layer", 0)
+        events = [
+            {
+                "kind": "checkpoint_restore",
+                "message": (
+                    f"restore strategy={strategy} checkpoint={checkpoint_path or 'none'}"
+                ),
+            }
+        ]
+        if self.restore_plan.get("checkpoint_payload_loaded"):
+            events.append(
+                {
+                    "kind": "checkpoint_payload_loaded",
+                    "message": (
+                        f"loaded kv_pages={len(self.restore_plan.get('recovered_kv_cache_pages', []))} "
+                        f"activation_ranges={len(self.restore_plan.get('activation_ranges', []))}"
+                    ),
+                }
+            )
+        if strategy == "hot_resume":
+            events.append(
+                {
+                    "kind": "restore_ready",
+                    "message": f"loaded checkpoint and resuming at layer {replay_from_layer}",
+                }
+            )
+        elif strategy == "replay_resume":
+            events.append(
+                {
+                    "kind": "restore_replay",
+                    "message": f"replaying execution from layer {replay_from_layer}",
+                }
+            )
+        return events
+
+    def _execute_inference(self, job_id: str, function_name: str) -> Dict[str, Any]:
+        """Execute inference using the configured model adapter."""
+        strategy = (
+            self.restore_plan.get("strategy", "fresh_start")
+            if self.restore_plan is not None
+            else "fresh_start"
+        )
+        replay_from_layer = (
+            int(self.restore_plan.get("replay_from_layer", 0))
+            if self.restore_plan is not None
+            else 0
+        )
+        next_layer_index = (
+            int(self.restore_plan.get("next_layer_index", 0))
+            if self.restore_plan is not None
+            else 0
+        )
+        execution_context = {
+            "job_id": job_id,
+            "worker_id": self.worker_id,
+            "slice_id": self.slice_id,
+            "resume_strategy": strategy,
+            "restore_checkpoint_path": (
+                self.restore_plan.get("restore_checkpoint_path")
+                if self.restore_plan is not None
+                else None
+            ),
+            "replay_from_layer": replay_from_layer,
+            "next_layer_index": max(next_layer_index, replay_from_layer + 1),
+            "checkpoint_elapsed_secs": (
+                self.restore_plan.get("checkpoint_elapsed_secs")
+                if self.restore_plan is not None
+                else None
+            ),
+            "checkpoint_complete": (
+                self.restore_plan.get("checkpoint_complete")
+                if self.restore_plan is not None
+                else None
+            ),
+            "recovered_kv_cache_pages": (
+                self.restore_plan.get("recovered_kv_cache_pages", [])
+                if self.restore_plan is not None
+                else []
+            ),
+            "activation_ranges": (
+                self.restore_plan.get("activation_ranges", [])
+                if self.restore_plan is not None
+                else []
+            ),
+            "model_state": self.model_state,
+        }
+
+        time.sleep(1)
+        args = request_args = []
+        kwargs = {}
+        if hasattr(self, "_active_request"):
+            request_args = self._active_request.get("args", []) or []
+            kwargs = self._active_request.get("kwargs", {}) or {}
+        args = request_args
+        adapter_result = self.model_adapter.infer(
+            function_name=function_name,
+            args=args,
+            kwargs=kwargs,
+            execution_context=execution_context,
+        )
+        return {
+            "job_id": job_id,
+            "function_name": function_name,
+            "worker_id": self.worker_id,
+            "slice_id": self.slice_id,
+            "resume_strategy": strategy,
+            "restore_checkpoint_path": execution_context["restore_checkpoint_path"],
+            "replay_from_layer": replay_from_layer,
+            "next_layer_index": execution_context["next_layer_index"],
+            "restored": self.restore_plan is not None,
+            "checkpoint_elapsed_secs": execution_context["checkpoint_elapsed_secs"],
+            "checkpoint_complete": execution_context["checkpoint_complete"],
+            "recovered_kv_cache_pages": execution_context["recovered_kv_cache_pages"],
+            "activation_ranges": execution_context["activation_ranges"],
+            "model_state": self.model_state,
+            "adapter_result": adapter_result,
+        }
     
     def process_request(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """
-        处理任务请求。
-        
-        请求格式：
+        Process a task request.
+
+        Request format:
         {
             "job_id": "job-123",
             "function_name": "generate_text",
             "args": [...],
             "kwargs": {...},
-            "checkpoint_handle": null  # 可选，用于恢复
+            "checkpoint_handle": null  # Optional, used for recovery
         }
-        
-        响应格式：
+
+        Response format:
         {
             "status": "success" | "error",
-            "result": ...,  # 成功时
-            "error": "...",  # 失败时
-            "events": [...]  # 执行事件
+            "result": ...,  # Present on success
+            "error": "...",  # Present on failure
+            "events": [...]  # Execution events
         }
         """
         job_id = request.get("job_id", "unknown")
@@ -136,51 +343,44 @@ class PythonWorker:
         events = []
         
         try:
-            # 发送开始事件
+            self._active_request = request
+            # Emit start event.
             events.append({
                 "kind": "worker_started",
                 "message": f"worker={self.worker_id} slice={self.slice_id} started"
             })
-            
-            # 检查是否需要恢复 checkpoint
+
+            # Recover from a checkpoint if the runtime has a restore plan.
+            events.extend(self._build_restore_events())
+
+            # Accept request-scoped checkpoint hints as a fallback.
             checkpoint_handle = request.get("checkpoint_handle")
             if checkpoint_handle:
                 events.append({
                     "kind": "checkpoint_restore",
                     "message": f"restoring from checkpoint {checkpoint_handle}"
                 })
-                # 实际实现需要加载 checkpoint
-            
-            # 执行任务（占位实现）
-            # 实际实现需要：
-            # 1. 反序列化函数和参数
-            # 2. 加载 PyTorch 模型
-            # 3. 执行推理
-            # 4. 序列化结果
-            
-            import time
-            time.sleep(1)  # 模拟推理
-            
-            # 检查抢占标志（Level-1 soft preemption）
+
+            # Execute the inference-like path and carry restore semantics through the result.
+            result = self._execute_inference(job_id, function_name)
+
+            # Check the preemption flag (Level-1 soft preemption).
             if self.preempt_flag:
                 events.append({
                     "kind": "preemption_requested",
                     "message": "creating safe-point checkpoint"
                 })
-                # 实际实现需要创建 checkpoint
                 return {
                     "status": "preempted",
                     "checkpoint_handle": "ckpt-123",
                     "events": events
                 }
-            
-            result = f"Result for {function_name} (job {job_id})"
-            
+
             events.append({
                 "kind": "worker_log",
-                "message": f"inference completed successfully"
+                "message": f"inference completed successfully via {self.model_adapter.__class__.__name__}"
             })
-            
+
             events.append({
                 "kind": "worker_completed",
                 "message": f"worker={self.worker_id} completed"
@@ -204,9 +404,12 @@ class PythonWorker:
                 "traceback": traceback.format_exc(),
                 "events": events
             }
+        finally:
+            if hasattr(self, "_active_request"):
+                del self._active_request
     
     def handle_preemption_signal(self, signum, frame):
-        """处理抢占信号（SIGTERM）"""
+        """Handle the preemption signal (SIGTERM)."""
         print(f"[Worker {self.worker_id}] Received preemption signal")
         self.preempt_flag = True
 
@@ -227,7 +430,7 @@ def main():
         cuda_visible_devices=args.cuda_visible_devices
     )
     
-    # 注册信号处理器（Level-2 preemption）
+    # Register the signal handler for Level-2 preemption.
     import signal
     signal.signal(signal.SIGTERM, worker.handle_preemption_signal)
     

@@ -89,9 +89,7 @@ mod cuda_impl {
             if ptr.is_null() {
                 return format!("CUDA error {error}");
             }
-            std::ffi::CStr::from_ptr(ptr)
-                .to_string_lossy()
-                .into_owned()
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
         }
     }
 
@@ -115,7 +113,7 @@ mod cuda_impl {
     /// Corresponds to cudaIpcOpenMemHandle.
     pub fn open_ipc_handle(device: &str, raw_handle: &[u8; 64]) -> Result<CudaIpcHandle> {
         let device_id = parse_device_id(device)?;
-        
+
         unsafe {
             // Set current device
             let ret = cudaSetDevice(device_id);
@@ -140,10 +138,7 @@ mod cuda_impl {
                 CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
             );
             if ret != 0 {
-                anyhow::bail!(
-                    "cudaIpcOpenMemHandle failed: {}",
-                    cuda_error_string(ret)
-                );
+                anyhow::bail!("cudaIpcOpenMemHandle failed: {}", cuda_error_string(ret));
             }
 
             Ok(CudaIpcHandle {
@@ -183,10 +178,7 @@ mod cuda_impl {
             let ret = cudaIpcGetMemHandle(&mut cuda_handle, dev_ptr);
             if ret != 0 {
                 cudaFree(dev_ptr); // Clean up allocated memory
-                anyhow::bail!(
-                    "cudaIpcGetMemHandle failed: {}",
-                    cuda_error_string(ret)
-                );
+                anyhow::bail!("cudaIpcGetMemHandle failed: {}", cuda_error_string(ret));
             }
 
             Ok(CudaIpcHandle {
@@ -323,7 +315,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         anyhow::bail!("odd hex length");
     }
     (0..hex.len())

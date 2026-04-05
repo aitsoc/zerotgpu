@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use axum::Router;
 use gittins_engine::RealClock;
-use global_scheduler::{http, service::SchedulerGrpcService, GlobalScheduler};
-use proto_definitions::scheduler::scheduler_control_server::SchedulerControlServer;
 use global_scheduler::tikv_raft::RaftServiceHandler;
+use global_scheduler::{http, service::SchedulerGrpcService, GlobalScheduler};
 use proto_definitions::scheduler::raft_service_server::RaftServiceServer;
+use proto_definitions::scheduler::scheduler_control_server::SchedulerControlServer;
 use shared_utils::{
-    config::{SchedulerConfig, StateBackend},
+    config::{load_config_or_default, SchedulerConfig, StateBackend},
+    graceful_shutdown::GracefulShutdown,
     tracing_support,
 };
 use tonic::transport::Server;
@@ -16,7 +17,12 @@ use tonic::transport::Server;
 #[tokio::main]
 async fn main() {
     tracing_support::init("global-scheduler");
-    let config = SchedulerConfig::default();
+    let config: SchedulerConfig = load_config_or_default(
+        std::env::var("ZEROTGPU_SCHEDULER_CONFIG").ok().as_deref(),
+    )
+    .expect("load scheduler config");
+    let shutdown = GracefulShutdown::new(30);
+    let signal_task = shutdown.install_signal_task();
     let addr: SocketAddr = config.grpc_bind_addr.parse().expect("valid bind addr");
     let metrics_addr: SocketAddr = config.metrics_bind_addr.parse().expect("valid bind addr");
 
@@ -72,52 +78,60 @@ async fn main() {
             scheduler.clone(),
             leadership_rx,
         ));
-        
+
         let metrics_app: Router = http::app(http::AppState {
             scheduler: scheduler.clone(),
         });
-        start_metrics_server(metrics_addr, metrics_app).await;
-        
-        start_grpc_server(addr, scheduler, Some(raft)).await;
+        start_metrics_server(metrics_addr, metrics_app, shutdown.clone()).await;
+
+        start_grpc_server(addr, scheduler, Some(raft), shutdown.clone()).await;
     } else {
         let scheduler = Arc::new(scheduler_obj);
         tokio::spawn(GlobalScheduler::run_loop(scheduler.clone()));
-        
+
         let metrics_app: Router = http::app(http::AppState {
             scheduler: scheduler.clone(),
         });
-        start_metrics_server(metrics_addr, metrics_app).await;
-        
-        start_grpc_server(addr, scheduler, None).await;
+        start_metrics_server(metrics_addr, metrics_app, shutdown.clone()).await;
+
+        start_grpc_server(addr, scheduler, None, shutdown.clone()).await;
     }
+    signal_task.abort();
 }
 
-async fn start_metrics_server(addr: SocketAddr, app: Router) {
+async fn start_metrics_server(addr: SocketAddr, app: Router, shutdown: GracefulShutdown) {
     tokio::spawn(async move {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .expect("bind scheduler metrics");
+        let server_shutdown = shutdown.clone();
         axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                server_shutdown.wait_for_shutdown().await;
+            })
             .await
             .expect("serve scheduler metrics");
     });
 }
 
 async fn start_grpc_server<C: gittins_engine::Clock + 'static>(
-    addr: SocketAddr, 
+    addr: SocketAddr,
     scheduler: Arc<GlobalScheduler<C>>,
-    raft: Option<openraft::Raft<global_scheduler::coordination::TypeConfig>>
+    raft: Option<openraft::Raft<global_scheduler::coordination::TypeConfig>>,
+    shutdown: GracefulShutdown,
 ) {
-    let mut builder = Server::builder()
-        .add_service(SchedulerControlServer::new(SchedulerGrpcService::new(
-            scheduler,
-        )));
+    let mut builder = Server::builder().add_service(SchedulerControlServer::new(
+        SchedulerGrpcService::new(scheduler),
+    ));
 
     if let Some(r) = raft {
         builder = builder.add_service(RaftServiceServer::new(RaftServiceHandler { raft: r }));
     }
 
-    builder.serve(addr)
+    builder
+        .serve_with_shutdown(addr, async move {
+            shutdown.wait_for_shutdown().await;
+        })
         .await
         .expect("serve scheduler grpc");
 }

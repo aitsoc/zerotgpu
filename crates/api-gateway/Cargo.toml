@@ -6,8 +6,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
+futures.workspace = true
 gittins-engine = { path = "../gittins-engine" }
+jsonwebtoken.workspace = true
 proto-definitions = { path = "../proto-definitions" }
 serde.workspace = true
 serde_json.workspace = true
@@ -15,7 +18,9 @@ shared-utils = { path = "../shared-utils" }
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
+tikv-client.workspace = true
 tower.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 global-scheduler = { path = "../global-scheduler" }

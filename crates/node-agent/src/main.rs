@@ -6,14 +6,18 @@ use node_agent::uds;
 use node_agent::worker_pool::WorkerPool;
 use node_agent::worker_supervisor::WorkerSupervisor;
 use proto_definitions::scheduler::node_execution_server::NodeExecutionServer;
-use shared_utils::{config::NodeAgentConfig, metrics::Metrics, tracing_support};
+use shared_utils::{
+    config::{load_config_or_default, NodeAgentConfig},
+    graceful_shutdown::GracefulShutdown,
+    metrics::Metrics,
+    tracing_support,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tonic::transport::Server;
 use tracing::info;
-use chitchat;
 
 #[tokio::main]
 async fn main() {
@@ -23,7 +27,12 @@ async fn main() {
         run_worker_process_from_args(&args).await;
         return;
     }
-    let config = NodeAgentConfig::default();
+    let config: NodeAgentConfig = load_config_or_default(
+        std::env::var("ZEROTGPU_NODE_AGENT_CONFIG").ok().as_deref(),
+    )
+    .expect("load node-agent config");
+    let shutdown = GracefulShutdown::new(30);
+    let signal_task = shutdown.install_signal_task();
     let metrics = Metrics::new("zerogpu_node_agent");
     let pool = Arc::new(Mutex::new(WorkerPool::with_uds_root(&config.uds_root)));
     let workers = pool.lock().await.workers();
@@ -36,7 +45,10 @@ async fn main() {
         .metrics_bind_addr
         .parse()
         .expect("valid node agent metrics addr");
-    let gossip_addr: SocketAddr = config.chitchat_listen_addr.parse().expect("valid join addr");
+    let gossip_addr: SocketAddr = config
+        .chitchat_listen_addr
+        .parse()
+        .expect("valid join addr");
     let chitchat_id = chitchat::ChitchatId {
         node_id: config.node_id.clone(),
         generation_id: std::time::SystemTime::now()
@@ -59,7 +71,7 @@ async fn main() {
         .await
         .expect("spawn chitchat");
 
-    tokio::spawn(heartbeat_loop(
+    let heartbeat_handle = tokio::spawn(heartbeat_loop(
         pool.clone(),
         supervisor.clone(),
         metrics.clone(),
@@ -69,11 +81,11 @@ async fn main() {
     ));
 
     let image_manager = Arc::new(node_agent::image_manager::ImageManager::default());
-    
+
     // Reaper for stale containers (every 5 minutes)
     let reaper = Arc::new(node_agent::reaper::Reaper::new(Duration::from_secs(300)));
     let reaper_clone = reaper.clone();
-    tokio::spawn(async move {
+    let reaper_handle = tokio::spawn(async move {
         reaper_clone.run_forever().await;
     });
 
@@ -81,14 +93,19 @@ async fn main() {
     let mig_controller = Arc::new(node_agent::mig_controller::MigController::new(
         pool.clone(),
         scheduler_endpoint.clone(),
-        0, // assume GPU 0 for now
+        config.gpu_index,
     ));
     let mig_clone = mig_controller.clone();
-    tokio::spawn(async move {
+    let mig_handle = tokio::spawn(async move {
         mig_clone.run_forever().await;
     });
 
-    let service = NodeExecutionService::new(pool.clone(), image_manager, scheduler_endpoint);
+    let service = NodeExecutionService::new(
+        pool.clone(),
+        image_manager,
+        scheduler_endpoint,
+        config.runtime.clone(),
+    );
     let addr: SocketAddr = config
         .execution_bind_addr
         .parse()
@@ -99,44 +116,51 @@ async fn main() {
         config: config.clone(),
         execution_endpoint: execution_endpoint.clone(),
     });
-    tokio::spawn(async move {
+    let metrics_shutdown = shutdown.clone();
+    let metrics_handle = tokio::spawn(async move {
         let listener = tokio::net::TcpListener::bind(metrics_addr)
             .await
             .expect("bind node-agent metrics");
         axum::serve(listener, metrics_app)
+            .with_graceful_shutdown(async move {
+                metrics_shutdown.wait_for_shutdown().await;
+            })
             .await
             .expect("serve node-agent metrics");
     });
     let service = NodeExecutionServer::new(service);
-    
-    // Graceful shutdown handler
+    let shutdown_watch = shutdown.clone();
     let pool_shutdown = pool.clone();
-    tokio::spawn(async move {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-        let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-        
-        tokio::select! {
-            _ = sigterm.recv() => info!("received SIGTERM, draining node..."),
-            _ = sigint.recv() => info!("received SIGINT, draining node..."),
-        };
-        
+    let shutdown_coordinator = tokio::spawn(async move {
+        shutdown_watch.wait_for_shutdown().await;
+        info!("shutdown requested, draining node-agent resources");
         pool_shutdown.lock().await.drain_all();
-        // Wait a bit for heartbeat to propagate "Draining" status
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        shutdown_watch.delay_before_exit(Duration::from_secs(2)).await;
+        shutdown_watch
+            .cancel_services(vec![
+                heartbeat_handle,
+                reaper_handle,
+                mig_handle,
+                metrics_handle,
+            ])
+            .await;
         info!("node-agent graceful shutdown complete");
-        std::process::exit(0);
     });
 
     println!(
         "node-agent={} uds_root={} workers={}",
         config.node_id, config.uds_root, available
     );
+    let grpc_shutdown = shutdown.clone();
     Server::builder()
         .add_service(service)
-        .serve(addr)
+        .serve_with_shutdown(addr, async move {
+            grpc_shutdown.wait_for_shutdown().await;
+        })
         .await
         .expect("serve node execution grpc");
+    let _ = shutdown_coordinator.await;
+    signal_task.abort();
 }
 
 async fn run_worker_process_from_args(args: &[String]) {
@@ -183,10 +207,12 @@ async fn heartbeat_loop(
         metrics
             .worker_pool_health
             .set(heartbeat.worker_pool_health as i64);
-        
+
         let chitchat_arc = chitchat_handle.chitchat();
         let mut chitchat = chitchat_arc.lock().await;
         let heartbeat_json = serde_json::to_string(&heartbeat).unwrap_or_default();
-        chitchat.self_node_state().set("node_heartbeat", &heartbeat_json);
+        chitchat
+            .self_node_state()
+            .set("node_heartbeat", &heartbeat_json);
     }
 }

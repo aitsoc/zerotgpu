@@ -46,7 +46,7 @@ impl AdaptiveBuckets {
         self.freq[k] += 1;
         self.samples.push_back(value);
         self.sample_count += 1;
-        if self.sample_count % 50 == 0 || now - self.last_rebuild > 300.0 {
+        if self.sample_count.is_multiple_of(50) || now - self.last_rebuild > 300.0 {
             self.rebuild(now);
         }
     }

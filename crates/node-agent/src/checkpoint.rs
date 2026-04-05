@@ -22,6 +22,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use proto_definitions::gittins::CheckpointHandle;
+use sha2::{Digest, Sha256};
 
 const CHECKPOINT_ROOT: &str = "/tmp/zerotgpu/checkpoints";
 
@@ -52,6 +53,50 @@ pub struct CheckpointMeta {
     pub preemption_level: PreemptionLevel,
     /// Whether contains complete state (vs partial results)
     pub is_complete: bool,
+    /// Checksum of the serialized payload for integrity validation.
+    pub payload_sha256: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RestoreContext {
+    pub job_id: String,
+    pub node_id: String,
+    pub restored: bool,
+    pub elapsed_secs: f64,
+    pub layer_index: usize,
+    pub is_complete: bool,
+    pub activation_ranges: Vec<(usize, usize)>,
+    pub kv_cache_pages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeStrategy {
+    FreshStart,
+    HotResume,
+    ReplayResume,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExecutionPlan {
+    pub strategy: ResumeStrategy,
+    pub restore_checkpoint_path: Option<String>,
+    pub replay_from_layer: usize,
+    pub next_layer_index: usize,
+    pub recovered_kv_cache_pages: Vec<String>,
+    pub activation_ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CheckpointPayload {
+    job_id: String,
+    node_id: String,
+    elapsed_secs: f64,
+    layer_index: usize,
+    preemption_level: PreemptionLevel,
+    is_complete: bool,
+    kv_cache_pages: Vec<String>,
+    activation_ranges: Vec<(usize, usize)>,
 }
 
 /// Soft preemption coordinator - manages three-level preemption strategy.
@@ -163,7 +208,6 @@ impl PreemptionCoordinator {
         // 3. Worker serializes activations and KV Cache
         // 4. Worker returns CheckpointHandle
 
-        // Current placeholder implementation: directly save checkpoint
         let handle = save_checkpoint_with_progress(
             job_id,
             node_id,
@@ -229,14 +273,7 @@ impl PreemptionCoordinator {
 ///   - `{job_id}.ckpt`: Activations binary data (placeholder, real tensor serialization in production)
 ///   - `{job_id}.ckpt.meta`: JSON metadata
 pub fn save_checkpoint(job_id: &str, node_id: &str) -> CheckpointHandle {
-    save_checkpoint_with_progress(
-        job_id,
-        node_id,
-        0.0,
-        0,
-        PreemptionLevel::SafePoint,
-        true,
-    )
+    save_checkpoint_with_progress(job_id, node_id, 0.0, 0, PreemptionLevel::SafePoint, true)
 }
 
 pub fn save_checkpoint_with_progress(
@@ -253,14 +290,19 @@ pub fn save_checkpoint_with_progress(
     let ckpt_path = root.join(format!("{job_id}.ckpt"));
     let meta_path = root.join(format!("{job_id}.ckpt.meta"));
 
-    // Write activations placeholder file (replace with real tensor serialization in production)
-    let _ = fs::write(
-        &ckpt_path,
-        format!(
-            "checkpoint job={job_id} node={node_id} layer={layer_index} level={:?}\n",
-            preemption_level
-        ),
-    );
+    let payload = CheckpointPayload {
+        job_id: job_id.into(),
+        node_id: node_id.into(),
+        elapsed_secs,
+        layer_index,
+        preemption_level,
+        is_complete,
+        kv_cache_pages: vec![format!("kv:{job_id}:{layer_index}")],
+        activation_ranges: vec![(layer_index, layer_index.saturating_add(1))],
+    };
+    let payload_bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    let payload_sha256 = format!("{:x}", Sha256::digest(&payload_bytes));
+    let _ = fs::write(&ckpt_path, payload_bytes);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -276,6 +318,7 @@ pub fn save_checkpoint_with_progress(
         saved_at_secs: now,
         preemption_level,
         is_complete,
+        payload_sha256,
     };
 
     if let Ok(json) = serde_json::to_string_pretty(&meta) {
@@ -309,7 +352,75 @@ pub fn restore_checkpoint(handle: &CheckpointHandle) -> Result<CheckpointMeta> {
         );
     }
 
+    let payload = fs::read(&ckpt_path)
+        .with_context(|| format!("read checkpoint payload: {}", ckpt_path.display()))?;
+    let actual_sha256 = format!("{:x}", Sha256::digest(&payload));
+    if actual_sha256 != meta.payload_sha256 {
+        anyhow::bail!(
+            "checkpoint checksum mismatch for job {}: expected {}, got {}",
+            handle.job_id,
+            meta.payload_sha256,
+            actual_sha256
+        );
+    }
+    let _: CheckpointPayload = serde_json::from_slice(&payload)
+        .with_context(|| format!("parse checkpoint payload for job {}", handle.job_id))?;
+
     Ok(meta)
+}
+
+/// Restore checkpoint metadata plus payload-derived execution context.
+pub fn restore_checkpoint_context(handle: &CheckpointHandle) -> Result<RestoreContext> {
+    let meta = restore_checkpoint(handle)?;
+    let root = Path::new(CHECKPOINT_ROOT);
+    let ckpt_path = root.join(&meta.activations_file);
+    let payload = fs::read(&ckpt_path)
+        .with_context(|| format!("read checkpoint payload: {}", ckpt_path.display()))?;
+    let payload: CheckpointPayload = serde_json::from_slice(&payload)
+        .with_context(|| format!("parse checkpoint payload for job {}", handle.job_id))?;
+
+    Ok(RestoreContext {
+        job_id: payload.job_id,
+        node_id: payload.node_id,
+        restored: true,
+        elapsed_secs: payload.elapsed_secs,
+        layer_index: payload.layer_index,
+        is_complete: payload.is_complete,
+        activation_ranges: payload.activation_ranges,
+        kv_cache_pages: payload.kv_cache_pages,
+    })
+}
+
+pub fn build_execution_plan(
+    handle: Option<&CheckpointHandle>,
+    restore_context: Option<&RestoreContext>,
+) -> ExecutionPlan {
+    match restore_context {
+        Some(context) if context.is_complete => ExecutionPlan {
+            strategy: ResumeStrategy::HotResume,
+            restore_checkpoint_path: handle.map(|checkpoint| checkpoint.checkpoint_path.clone()),
+            replay_from_layer: context.layer_index,
+            next_layer_index: context.layer_index.saturating_add(1),
+            recovered_kv_cache_pages: context.kv_cache_pages.clone(),
+            activation_ranges: context.activation_ranges.clone(),
+        },
+        Some(context) => ExecutionPlan {
+            strategy: ResumeStrategy::ReplayResume,
+            restore_checkpoint_path: handle.map(|checkpoint| checkpoint.checkpoint_path.clone()),
+            replay_from_layer: context.layer_index.saturating_sub(1),
+            next_layer_index: context.layer_index,
+            recovered_kv_cache_pages: context.kv_cache_pages.clone(),
+            activation_ranges: context.activation_ranges.clone(),
+        },
+        None => ExecutionPlan {
+            strategy: ResumeStrategy::FreshStart,
+            restore_checkpoint_path: None,
+            replay_from_layer: 0,
+            next_layer_index: 0,
+            recovered_kv_cache_pages: Vec::new(),
+            activation_ranges: Vec::new(),
+        },
+    }
 }
 
 /// Delete checkpoint files (cleanup after task completion).
@@ -426,5 +537,53 @@ mod tests {
         assert!(pending.iter().any(|m| m.job_id == job_id));
 
         cleanup_checkpoint(&job_id);
+    }
+
+    #[test]
+    fn execution_plan_uses_hot_resume_for_complete_checkpoint() {
+        let plan = build_execution_plan(
+            Some(&CheckpointHandle {
+                job_id: "job-hot".into(),
+                node_id: "node-1".into(),
+                checkpoint_path: "/tmp/zerotgpu/checkpoints/job-hot.ckpt".into(),
+            }),
+            Some(&RestoreContext {
+                job_id: "job-hot".into(),
+                node_id: "node-1".into(),
+                restored: true,
+                elapsed_secs: 3.0,
+                layer_index: 6,
+                is_complete: true,
+                activation_ranges: vec![(6, 7)],
+                kv_cache_pages: vec!["kv:job-hot:6".into()],
+            }),
+        );
+        assert_eq!(plan.strategy, ResumeStrategy::HotResume);
+        assert_eq!(plan.replay_from_layer, 6);
+        assert_eq!(plan.next_layer_index, 7);
+    }
+
+    #[test]
+    fn execution_plan_uses_replay_resume_for_partial_checkpoint() {
+        let plan = build_execution_plan(
+            Some(&CheckpointHandle {
+                job_id: "job-replay".into(),
+                node_id: "node-1".into(),
+                checkpoint_path: "/tmp/zerotgpu/checkpoints/job-replay.ckpt".into(),
+            }),
+            Some(&RestoreContext {
+                job_id: "job-replay".into(),
+                node_id: "node-1".into(),
+                restored: true,
+                elapsed_secs: 3.0,
+                layer_index: 6,
+                is_complete: false,
+                activation_ranges: vec![(6, 7)],
+                kv_cache_pages: vec!["kv:job-replay:6".into()],
+            }),
+        );
+        assert_eq!(plan.strategy, ResumeStrategy::ReplayResume);
+        assert_eq!(plan.replay_from_layer, 5);
+        assert_eq!(plan.next_layer_index, 6);
     }
 }

@@ -113,37 +113,40 @@ pub struct JobMeta {
     pub secrets: std::collections::HashMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct JobMetaInput {
+    pub user_id: String,
+    pub space_id: String,
+    pub tier: UserTier,
+    pub size: GpuSize,
+    pub hint: f64,
+    pub image_ref: String,
+    pub env_vars: std::collections::HashMap<String, String>,
+    pub secrets: std::collections::HashMap<String, String>,
+}
+
 impl JobMeta {
-    pub fn new(
-        user_id: &str,
-        space_id: &str,
-        tier: UserTier,
-        size: GpuSize,
-        hint: f64,
-        image_ref: String,
-        env_vars: std::collections::HashMap<String, String>,
-        secrets: std::collections::HashMap<String, String>,
-        clock: &dyn Clock,
-    ) -> Self {
-        let hint = if hint > 0.0 && hint.is_finite() {
-            hint
+    pub fn new(input: JobMetaInput, clock: &dyn Clock) -> Self {
+        let hint = if input.hint > 0.0 && input.hint.is_finite() {
+            input.hint
         } else {
-            warn!("invalid duration_hint={hint}, defaulting to 30s");
+            warn!("invalid duration_hint={}, defaulting to 30s", input.hint);
             30.0
         };
         let now = clock.now_secs();
+        let slo_deadline = now + hint * input.tier.slo_multiplier();
         Self {
             job_id: Uuid::new_v4().to_string(),
-            user_id: user_id.into(),
-            space_id: space_id.into(),
-            tier: tier.clone(),
-            size,
+            user_id: input.user_id,
+            space_id: input.space_id,
+            tier: input.tier,
+            size: input.size,
             duration_hint: hint,
             enqueued_secs: now,
-            slo_deadline: now + hint * tier.slo_multiplier(),
-            image_ref,
-            env_vars,
-            secrets,
+            slo_deadline,
+            image_ref: input.image_ref,
+            env_vars: input.env_vars,
+            secrets: input.secrets,
         }
     }
 
@@ -304,6 +307,12 @@ impl EngineState {
     }
 }
 
+impl Default for EngineState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn default_prior() -> AdaptiveBuckets {
     let mut prior = AdaptiveBuckets::new();
     for i in 1..=B {
@@ -327,14 +336,16 @@ mod tests {
         let state = EngineState::new();
         let clock = MockClock::default();
         let job = JobMeta::new(
-            "u",
-            "space",
-            UserTier::Pro,
-            GpuSize::Large,
-            20.0,
-            "image".into(),
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
+            JobMetaInput {
+                user_id: "u".into(),
+                space_id: "space".into(),
+                tier: UserTier::Pro,
+                size: GpuSize::Large,
+                hint: 20.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
+            },
             &clock,
         );
         state.complete_job(&job, 22.0, 22.0).await;
@@ -346,14 +357,16 @@ mod tests {
         let state = EngineState::new();
         let clock = MockClock::default();
         let job = JobMeta::new(
-            "u",
-            "space-drift",
-            UserTier::Pro,
-            GpuSize::Large,
-            5.0,
-            "image".into(),
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
+            JobMetaInput {
+                user_id: "u".into(),
+                space_id: "space-drift".into(),
+                tier: UserTier::Pro,
+                size: GpuSize::Large,
+                hint: 5.0,
+                image_ref: "image".into(),
+                env_vars: std::collections::HashMap::new(),
+                secrets: std::collections::HashMap::new(),
+            },
             &clock,
         );
         // Establish baseline (short jobs)

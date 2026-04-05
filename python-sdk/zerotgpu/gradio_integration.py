@@ -8,6 +8,8 @@ import functools
 from typing import Callable, Any, Optional
 import gradio as gr
 
+from .client import ZeroTGPUClient
+
 
 def wrap_gradio_interface(
     interface: gr.Interface,
@@ -145,8 +147,6 @@ def create_gpu_status_component() -> gr.HTML:
     Returns:
         Gradio HTML component
     """
-    from .client import ZeroTGPUClient
-    
     def get_status_html():
         try:
             client = ZeroTGPUClient()

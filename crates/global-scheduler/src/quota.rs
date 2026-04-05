@@ -138,7 +138,7 @@ mod tests {
         let _ = q.try_consume(60.0, 0.0);
         // Replenish burst
         let _ = q.try_consume(0.0, 300.0); // Wait 300s for replenishment
-        // Consume again until approaching daily limit
+                                           // Consume again until approaching daily limit
         let _ = q.try_consume(60.0, 300.0);
         let _ = q.try_consume(60.0, 600.0);
         let _ = q.try_consume(20.0, 900.0);
@@ -168,6 +168,10 @@ mod tests {
         assert!(q.daily_used > 0.0);
         // Advance 24h+1s, window resets
         let _ = q.try_consume(0.0, 86_401.0);
-        assert!(q.daily_used < 1.0, "daily_used should reset, got {}", q.daily_used);
+        assert!(
+            q.daily_used < 1.0,
+            "daily_used should reset, got {}",
+            q.daily_used
+        );
     }
 }

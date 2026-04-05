@@ -1,22 +1,27 @@
-use std::fmt::Debug;
-use std::ops::RangeBounds;
 use openraft::{
     storage::{LogState, Snapshot, SnapshotMeta},
-    Entry, LogId, OptionalSend, RaftLogReader, RaftSnapshotBuilder,
-    RaftStorage, StorageError, StoredMembership, Vote, AnyError, StorageIOError,
+    AnyError, Entry, LogId, OptionalSend, RaftLogReader, RaftSnapshotBuilder, RaftStorage,
+    StorageError, StorageIOError, StoredMembership, Vote,
 };
+use std::fmt::Debug;
+use std::ops::RangeBounds;
 use tikv_client::TransactionClient;
 
-use tonic::{Request, Response, Status};
 use proto_definitions::scheduler::{
-    raft_service_server::RaftService,
-    raft_service_client::RaftServiceClient,
-    RaftRequest, RaftResponse,
+    raft_service_client::RaftServiceClient, raft_service_server::RaftService, RaftRequest,
+    RaftResponse,
 };
+use tonic::{Request, Response, Status};
 
 use crate::coordination::TypeConfig;
 
-
+type MembershipState = (
+    Option<LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>,
+    StoredMembership<
+        <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+        <TypeConfig as openraft::RaftTypeConfig>::Node,
+    >,
+);
 
 #[derive(Clone)]
 pub struct TiKVRaftStore {
@@ -66,7 +71,10 @@ impl RaftLogReader<TypeConfig> for TiKVRaftStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<TypeConfig>>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+    ) -> Result<
+        Vec<Entry<TypeConfig>>,
+        StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+    > {
         let start = match range.start_bound() {
             std::ops::Bound::Included(i) => self.log_key(*i),
             std::ops::Bound::Excluded(i) => self.log_key(*i + 1),
@@ -78,12 +86,20 @@ impl RaftLogReader<TypeConfig> for TiKVRaftStore {
             std::ops::Bound::Unbounded => format!("{}~", self.log_prefix()), // ~ is after /
         };
 
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
-        let kvs = txn.scan(start..end, 1000).await.map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
-        
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
+        let kvs = txn
+            .scan(start..end, 1000)
+            .await
+            .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
+
         let mut entries = Vec::new();
         for kv in kvs {
-            let entry = serde_json::from_slice(kv.value()).map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
+            let entry = serde_json::from_slice(kv.value())
+                .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
             entries.push(entry);
         }
         Ok(entries)
@@ -91,7 +107,10 @@ impl RaftLogReader<TypeConfig> for TiKVRaftStore {
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for TiKVRaftStore {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+    async fn build_snapshot(
+        &mut self,
+    ) -> Result<Snapshot<TypeConfig>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>
+    {
         Ok(Snapshot {
             meta: SnapshotMeta::default(),
             snapshot: Box::new(std::io::Cursor::new(vec![])),
@@ -103,53 +122,124 @@ impl RaftStorage<TypeConfig> for TiKVRaftStore {
     type LogReader = Self;
     type SnapshotBuilder = Self;
 
-    async fn save_vote(&mut self, vote: &Vote<<TypeConfig as openraft::RaftTypeConfig>::NodeId>) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::write_vote(AnyError::new(&e)))?;
-        let data = serde_json::to_vec(vote).map_err(|e| StorageIOError::write_vote(AnyError::new(&e)))?;
-        txn.put(self.vote_key(), data).await.map_err(|e| StorageIOError::write_vote(AnyError::new(&e)))?;
-        txn.commit().await.map_err(|e| StorageIOError::write_vote(AnyError::new(&e)))?;
+    async fn save_vote(
+        &mut self,
+        vote: &Vote<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+    ) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::write_vote(AnyError::new(&e)))?;
+        let data =
+            serde_json::to_vec(vote).map_err(|e| StorageIOError::write_vote(AnyError::new(&e)))?;
+        txn.put(self.vote_key(), data)
+            .await
+            .map_err(|e| StorageIOError::write_vote(AnyError::new(&e)))?;
+        txn.commit()
+            .await
+            .map_err(|e| StorageIOError::write_vote(AnyError::new(&e)))?;
         Ok(())
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::read_vote(AnyError::new(&e)))?;
-        let data = txn.get(self.vote_key()).await.map_err(|e| StorageIOError::read_vote(AnyError::new(&e)))?;
+    async fn read_vote(
+        &mut self,
+    ) -> Result<
+        Option<Vote<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>,
+        StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+    > {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::read_vote(AnyError::new(&e)))?;
+        let data = txn
+            .get(self.vote_key())
+            .await
+            .map_err(|e| StorageIOError::read_vote(AnyError::new(&e)))?;
         if let Some(data) = data {
-            let vote = serde_json::from_slice(&data).map_err(|e| StorageIOError::read_vote(AnyError::new(&e)))?;
+            let vote = serde_json::from_slice(&data)
+                .map_err(|e| StorageIOError::read_vote(AnyError::new(&e)))?;
             return Ok(Some(vote));
         }
         Ok(None)
     }
 
-    async fn save_committed(&mut self, committed: Option<LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-        let data = serde_json::to_vec(&committed).map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-        txn.put(self.committed_key(), data).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-        txn.commit().await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+    async fn save_committed(
+        &mut self,
+        committed: Option<LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>,
+    ) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        let data = serde_json::to_vec(&committed)
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        txn.put(self.committed_key(), data)
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        txn.commit()
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         Ok(())
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
-        let data = txn.get(self.committed_key()).await.map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
+    async fn read_committed(
+        &mut self,
+    ) -> Result<
+        Option<LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>,
+        StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+    > {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
+        let data = txn
+            .get(self.committed_key())
+            .await
+            .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
         if let Some(data) = data {
-            let committed = serde_json::from_slice(&data).map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
+            let committed = serde_json::from_slice(&data)
+                .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
             return Ok(committed);
         }
         Ok(None)
     }
 
-    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
-        
-        let last_purged_log_id = if let Some(data) = txn.get(self.last_purged_id_key()).await.map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))? {
-            Some(serde_json::from_slice(&data).map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?)
+    async fn get_log_state(
+        &mut self,
+    ) -> Result<LogState<TypeConfig>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>
+    {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?;
+
+        let last_purged_log_id = if let Some(data) = txn
+            .get(self.last_purged_id_key())
+            .await
+            .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?
+        {
+            Some(
+                serde_json::from_slice(&data)
+                    .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?,
+            )
         } else {
             None
         };
 
-        let last_log_id = if let Some(data) = txn.get(self.last_log_id_key()).await.map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))? {
-            Some(serde_json::from_slice(&data).map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?)
+        let last_log_id = if let Some(data) = txn
+            .get(self.last_log_id_key())
+            .await
+            .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?
+        {
+            Some(
+                serde_json::from_slice(&data)
+                    .map_err(|e| StorageIOError::read_logs(AnyError::new(&e)))?,
+            )
         } else {
             None
         };
@@ -164,7 +254,10 @@ impl RaftStorage<TypeConfig> for TiKVRaftStore {
         self.clone()
     }
 
-    async fn append_to_log<I>(&mut self, entries: I) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>
+    async fn append_to_log<I>(
+        &mut self,
+        entries: I,
+    ) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>
     where
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
     {
@@ -173,79 +266,142 @@ impl RaftStorage<TypeConfig> for TiKVRaftStore {
             return Ok(());
         }
 
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-        
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+
         let mut last_log_id = None;
         for entry in &entries {
             let key = self.log_key(entry.log_id.index);
-            let data = serde_json::to_vec(entry).map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-            txn.put(key, data).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+            let data = serde_json::to_vec(entry)
+                .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+            txn.put(key, data)
+                .await
+                .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
             last_log_id = Some(entry.log_id);
         }
 
         if let Some(la) = last_log_id {
-            let data = serde_json::to_vec(&la).map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-            txn.put(self.last_log_id_key(), data).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+            let data = serde_json::to_vec(&la)
+                .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+            txn.put(self.last_log_id_key(), data)
+                .await
+                .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         }
 
-        txn.commit().await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        txn.commit()
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         Ok(())
     }
 
-    async fn delete_conflict_logs_since(&mut self, log_id: LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+    async fn delete_conflict_logs_since(
+        &mut self,
+        log_id: LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+    ) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         let start = self.log_key(log_id.index);
         let end = format!("{}~", self.log_prefix());
-        let kvs = txn.scan(start..end, 1000).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-        
+        let kvs = txn
+            .scan(start..end, 1000)
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+
         for kv in kvs {
-            txn.delete(kv.key().to_owned()).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+            txn.delete(kv.key().to_owned())
+                .await
+                .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         }
 
         // Update log state
         let last_log_id = LogId::new(log_id.leader_id, log_id.index - 1);
-        let data = serde_json::to_vec(&last_log_id).map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-        txn.put(self.last_log_id_key(), data).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        let data = serde_json::to_vec(&last_log_id)
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        txn.put(self.last_log_id_key(), data)
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
 
-        txn.commit().await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        txn.commit()
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         Ok(())
     }
 
-    async fn purge_logs_upto(&mut self, log_id: LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+    async fn purge_logs_upto(
+        &mut self,
+        log_id: LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+    ) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         let start = self.log_prefix();
         let end = self.log_key(log_id.index + 1);
-        let kvs = txn.scan(start..end, 1000).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-        
+        let kvs = txn
+            .scan(start..end, 1000)
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+
         for kv in kvs {
-            txn.delete(kv.key().to_owned()).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+            txn.delete(kv.key().to_owned())
+                .await
+                .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         }
 
         // Update log state
-        let data = serde_json::to_vec(&log_id).map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
-        txn.put(self.last_purged_id_key(), data).await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        let data = serde_json::to_vec(&log_id)
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        txn.put(self.last_purged_id_key(), data)
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
 
-        txn.commit().await.map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
+        txn.commit()
+            .await
+            .map_err(|e| StorageIOError::write_logs(AnyError::new(&e)))?;
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     async fn last_applied_state(
         &mut self,
-    ) -> Result<(Option<LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>, StoredMembership<<TypeConfig as openraft::RaftTypeConfig>::NodeId, <TypeConfig as openraft::RaftTypeConfig>::Node>), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?;
-        let data = txn.get(self.last_applied_key()).await.map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?;
-        
-        let (last_applied, membership): (Option<LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>, StoredMembership<<TypeConfig as openraft::RaftTypeConfig>::NodeId, <TypeConfig as openraft::RaftTypeConfig>::Node>) = if let Some(data) = data {
-            serde_json::from_slice(&data).map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?
+    ) -> Result<MembershipState, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>
+    {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?;
+        let data = txn
+            .get(self.last_applied_key())
+            .await
+            .map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?;
+
+        let (last_applied, membership): MembershipState = if let Some(data) = data {
+            serde_json::from_slice(&data)
+                .map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?
         } else {
             (None, StoredMembership::default())
         };
-        
+
         Ok((last_applied, membership))
     }
 
-    async fn apply_to_state_machine(&mut self, entries: &[Entry<TypeConfig>]) -> Result<Vec<String>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
-        let mut txn = self.client.begin_optimistic().await.map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
+    async fn apply_to_state_machine(
+        &mut self,
+        entries: &[Entry<TypeConfig>],
+    ) -> Result<Vec<String>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+        let mut txn = self
+            .client
+            .begin_optimistic()
+            .await
+            .map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
         let mut res = Vec::new();
 
         let mut last_applied = None;
@@ -260,7 +416,9 @@ impl RaftStorage<TypeConfig> for TiKVRaftStore {
                 }
                 openraft::EntryPayload::Normal(data) => {
                     let key = format!("{}{}", self.sm_prefix(), entry.log_id.index);
-                    txn.put(key, data.clone()).await.map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
+                    txn.put(key, data.clone())
+                        .await
+                        .map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
                     res.push(data.clone());
                 }
                 openraft::EntryPayload::Membership(m) => {
@@ -272,9 +430,13 @@ impl RaftStorage<TypeConfig> for TiKVRaftStore {
         }
 
         if let Some(la) = last_applied {
-            let current_state_data = txn.get(self.last_applied_key()).await.map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?;
-            let (_, mut membership): (Option<LogId<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>, StoredMembership<<TypeConfig as openraft::RaftTypeConfig>::NodeId, <TypeConfig as openraft::RaftTypeConfig>::Node>) = if let Some(data) = current_state_data {
-                serde_json::from_slice(&data).map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?
+            let current_state_data = txn
+                .get(self.last_applied_key())
+                .await
+                .map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?;
+            let (_, mut membership): MembershipState = if let Some(data) = current_state_data {
+                serde_json::from_slice(&data)
+                    .map_err(|e| StorageIOError::read_state_machine(AnyError::new(&e)))?
             } else {
                 (None, StoredMembership::default())
             };
@@ -283,11 +445,16 @@ impl RaftStorage<TypeConfig> for TiKVRaftStore {
                 membership = m;
             }
 
-            let new_state_data = serde_json::to_vec(&(Some(la), membership)).map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
-            txn.put(self.last_applied_key(), new_state_data).await.map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
+            let new_state_data = serde_json::to_vec(&(Some(la), membership))
+                .map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
+            txn.put(self.last_applied_key(), new_state_data)
+                .await
+                .map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
         }
 
-        txn.commit().await.map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
+        txn.commit()
+            .await
+            .map_err(|e| StorageIOError::write_state_machine(AnyError::new(&e)))?;
         Ok(res)
     }
 
@@ -295,19 +462,32 @@ impl RaftStorage<TypeConfig> for TiKVRaftStore {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<std::io::Cursor<Vec<u8>>>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+    async fn begin_receiving_snapshot(
+        &mut self,
+    ) -> Result<
+        Box<std::io::Cursor<Vec<u8>>>,
+        StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+    > {
         Ok(Box::new(std::io::Cursor::new(vec![])))
     }
 
     async fn install_snapshot(
         &mut self,
-        _meta: &SnapshotMeta<<TypeConfig as openraft::RaftTypeConfig>::NodeId, <TypeConfig as openraft::RaftTypeConfig>::Node>,
+        _meta: &SnapshotMeta<
+            <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+            <TypeConfig as openraft::RaftTypeConfig>::Node,
+        >,
         _snapshot: Box<std::io::Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
         Ok(())
     }
 
-    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>> {
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<
+        Option<Snapshot<TypeConfig>>,
+        StorageError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+    > {
         Ok(None)
     }
 }
@@ -325,8 +505,16 @@ impl TonicRaftNetworkFactory {
 impl openraft::network::RaftNetworkFactory<TypeConfig> for TonicRaftNetworkFactory {
     type Network = TonicRaftNetwork;
 
-    async fn new_client(&mut self, target: <TypeConfig as openraft::RaftTypeConfig>::NodeId, _node: &<TypeConfig as openraft::RaftTypeConfig>::Node) -> Self::Network {
-        let endpoint = self.node_endpoints.get(&target).cloned().unwrap_or_else(|| format!("http://node-{}:50051", target));
+    async fn new_client(
+        &mut self,
+        target: <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+        _node: &<TypeConfig as openraft::RaftTypeConfig>::Node,
+    ) -> Self::Network {
+        let endpoint = self
+            .node_endpoints
+            .get(&target)
+            .cloned()
+            .unwrap_or_else(|| format!("http://node-{}:50051", target));
         TonicRaftNetwork { endpoint }
     }
 }
@@ -340,12 +528,31 @@ impl openraft::network::RaftNetwork<TypeConfig> for TonicRaftNetwork {
         &mut self,
         rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
         _option: openraft::network::RPCOption,
-    ) -> Result<openraft::raft::AppendEntriesResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId>, openraft::error::RPCError<<TypeConfig as openraft::RaftTypeConfig>::NodeId, <TypeConfig as openraft::RaftTypeConfig>::Node, openraft::error::RaftError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>> {
-        let mut client = RaftServiceClient::connect(self.endpoint.clone()).await.map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let data = serde_json::to_vec(&rpc).map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let request = Request::new(RaftRequest { data: data.into() });
-        let response = client.append_entries(request).await.map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let result: openraft::raft::AppendEntriesResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId> = serde_json::from_slice(&response.into_inner().data).map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
+    ) -> Result<
+        openraft::raft::AppendEntriesResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+        openraft::error::RPCError<
+            <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+            <TypeConfig as openraft::RaftTypeConfig>::Node,
+            openraft::error::RaftError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+        >,
+    > {
+        let mut client = RaftServiceClient::connect(self.endpoint.clone())
+            .await
+            .map_err(|e| {
+                openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+            })?;
+        let data = serde_json::to_vec(&rpc).map_err(|e| {
+            openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+        })?;
+        let request = Request::new(RaftRequest { data });
+        let response = client.append_entries(request).await.map_err(|e| {
+            openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+        })?;
+        let result: openraft::raft::AppendEntriesResponse<
+            <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+        > = serde_json::from_slice(&response.into_inner().data).map_err(|e| {
+            openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+        })?;
         Ok(result)
     }
 
@@ -353,12 +560,34 @@ impl openraft::network::RaftNetwork<TypeConfig> for TonicRaftNetwork {
         &mut self,
         rpc: openraft::raft::InstallSnapshotRequest<TypeConfig>,
         _option: openraft::network::RPCOption,
-    ) -> Result<openraft::raft::InstallSnapshotResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId>, openraft::error::RPCError<<TypeConfig as openraft::RaftTypeConfig>::NodeId, <TypeConfig as openraft::RaftTypeConfig>::Node, openraft::error::RaftError<<TypeConfig as openraft::RaftTypeConfig>::NodeId, openraft::error::InstallSnapshotError>>> {
-        let mut client = RaftServiceClient::connect(self.endpoint.clone()).await.map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let data = serde_json::to_vec(&rpc).map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let request = Request::new(RaftRequest { data: data.into() });
-        let response = client.install_snapshot(request).await.map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let result: openraft::raft::InstallSnapshotResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId> = serde_json::from_slice(&response.into_inner().data).map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
+    ) -> Result<
+        openraft::raft::InstallSnapshotResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+        openraft::error::RPCError<
+            <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+            <TypeConfig as openraft::RaftTypeConfig>::Node,
+            openraft::error::RaftError<
+                <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+                openraft::error::InstallSnapshotError,
+            >,
+        >,
+    > {
+        let mut client = RaftServiceClient::connect(self.endpoint.clone())
+            .await
+            .map_err(|e| {
+                openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+            })?;
+        let data = serde_json::to_vec(&rpc).map_err(|e| {
+            openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+        })?;
+        let request = Request::new(RaftRequest { data });
+        let response = client.install_snapshot(request).await.map_err(|e| {
+            openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+        })?;
+        let result: openraft::raft::InstallSnapshotResponse<
+            <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+        > = serde_json::from_slice(&response.into_inner().data).map_err(|e| {
+            openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+        })?;
         Ok(result)
     }
 
@@ -366,12 +595,30 @@ impl openraft::network::RaftNetwork<TypeConfig> for TonicRaftNetwork {
         &mut self,
         rpc: openraft::raft::VoteRequest<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
         _option: openraft::network::RPCOption,
-    ) -> Result<openraft::raft::VoteResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId>, openraft::error::RPCError<<TypeConfig as openraft::RaftTypeConfig>::NodeId, <TypeConfig as openraft::RaftTypeConfig>::Node, openraft::error::RaftError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>>> {
-        let mut client = RaftServiceClient::connect(self.endpoint.clone()).await.map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let data = serde_json::to_vec(&rpc).map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let request = Request::new(RaftRequest { data: data.into() });
-        let response = client.vote(request).await.map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-        let result: openraft::raft::VoteResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId> = serde_json::from_slice(&response.into_inner().data).map_err(|e| openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e)))?;
+    ) -> Result<
+        openraft::raft::VoteResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+        openraft::error::RPCError<
+            <TypeConfig as openraft::RaftTypeConfig>::NodeId,
+            <TypeConfig as openraft::RaftTypeConfig>::Node,
+            openraft::error::RaftError<<TypeConfig as openraft::RaftTypeConfig>::NodeId>,
+        >,
+    > {
+        let mut client = RaftServiceClient::connect(self.endpoint.clone())
+            .await
+            .map_err(|e| {
+                openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+            })?;
+        let data = serde_json::to_vec(&rpc).map_err(|e| {
+            openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+        })?;
+        let request = Request::new(RaftRequest { data });
+        let response = client.vote(request).await.map_err(|e| {
+            openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+        })?;
+        let result: openraft::raft::VoteResponse<<TypeConfig as openraft::RaftTypeConfig>::NodeId> =
+            serde_json::from_slice(&response.into_inner().data).map_err(|e| {
+                openraft::error::RPCError::Network(openraft::error::NetworkError::new(&e))
+            })?;
         Ok(result)
     }
 }
@@ -382,24 +629,48 @@ pub struct RaftServiceHandler {
 
 #[tonic::async_trait]
 impl RaftService for RaftServiceHandler {
-    async fn append_entries(&self, request: Request<RaftRequest>) -> Result<Response<RaftResponse>, Status> {
-        let req: openraft::raft::AppendEntriesRequest<TypeConfig> = serde_json::from_slice(&request.into_inner().data).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let res = self.raft.append_entries(req).await.map_err(|e| Status::internal(e.to_string()))?;
+    async fn append_entries(
+        &self,
+        request: Request<RaftRequest>,
+    ) -> Result<Response<RaftResponse>, Status> {
+        let req: openraft::raft::AppendEntriesRequest<TypeConfig> =
+            serde_json::from_slice(&request.into_inner().data)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let res = self
+            .raft
+            .append_entries(req)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
         let data = serde_json::to_vec(&res).map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(RaftResponse { data: data.into() }))
+        Ok(Response::new(RaftResponse { data }))
     }
 
-    async fn install_snapshot(&self, request: Request<RaftRequest>) -> Result<Response<RaftResponse>, Status> {
-        let req: openraft::raft::InstallSnapshotRequest<TypeConfig> = serde_json::from_slice(&request.into_inner().data).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let res = self.raft.install_snapshot(req).await.map_err(|e| Status::internal(e.to_string()))?;
+    async fn install_snapshot(
+        &self,
+        request: Request<RaftRequest>,
+    ) -> Result<Response<RaftResponse>, Status> {
+        let req: openraft::raft::InstallSnapshotRequest<TypeConfig> =
+            serde_json::from_slice(&request.into_inner().data)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let res = self
+            .raft
+            .install_snapshot(req)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
         let data = serde_json::to_vec(&res).map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(RaftResponse { data: data.into() }))
+        Ok(Response::new(RaftResponse { data }))
     }
 
     async fn vote(&self, request: Request<RaftRequest>) -> Result<Response<RaftResponse>, Status> {
-        let req: openraft::raft::VoteRequest<<TypeConfig as openraft::RaftTypeConfig>::NodeId> = serde_json::from_slice(&request.into_inner().data).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let res = self.raft.vote(req).await.map_err(|e| Status::internal(e.to_string()))?;
+        let req: openraft::raft::VoteRequest<<TypeConfig as openraft::RaftTypeConfig>::NodeId> =
+            serde_json::from_slice(&request.into_inner().data)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let res = self
+            .raft
+            .vote(req)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
         let data = serde_json::to_vec(&res).map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(RaftResponse { data: data.into() }))
+        Ok(Response::new(RaftResponse { data }))
     }
 }

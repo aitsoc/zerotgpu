@@ -40,7 +40,7 @@ impl RaftManager {
         let network = crate::tikv_raft::TonicRaftNetworkFactory::new(node_endpoints);
 
         let raft = Raft::new(node_id, config, network, log_store, sm_store).await?;
-        
+
         Ok(Self { raft })
     }
 }
@@ -54,11 +54,17 @@ impl DEngineElector {
         let path = std::path::PathBuf::from("/tmp/zerotgpu/d_engine");
         std::fs::create_dir_all(&path)?;
 
-        let storage_engine = Arc::new(d_engine::FileStorageEngine::new(path.join("storage")).expect("d-engine storage init"));
-        let state_machine = Arc::new(d_engine::FileStateMachine::new(path.join("state_machine")).await.expect("d-engine sm init"));
-        
+        let storage_engine = Arc::new(
+            d_engine::FileStorageEngine::new(path.join("storage")).expect("d-engine storage init"),
+        );
+        let state_machine = Arc::new(
+            d_engine::FileStateMachine::new(path.join("state_machine"))
+                .await
+                .expect("d-engine sm init"),
+        );
+
         let (_tx_graceful, rx_graceful) = watch::channel(());
-        
+
         let node = d_engine::NodeBuilder::new(Some(config_path), rx_graceful)
             .storage_engine(storage_engine)
             .state_machine(state_machine)
@@ -77,12 +83,12 @@ impl DEngineElector {
         });
 
         let (tx, rx) = watch::channel(false);
-        
+
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
             loop {
                 interval.tick().await;
-                
+
                 // Try to check leadership via client
                 let client_res = d_engine::client::Client::builder(vec![rpc_addr.clone()])
                     .build()

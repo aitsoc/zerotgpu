@@ -57,7 +57,7 @@ class TorchMigrationManager:
             # Call original method
             return original_to(self, *args, **kwargs)
 
-        # 替换方法
+        # Replace the original method with the patched implementation.
         nn.Module.to = patched_to
         self._installed = True
 

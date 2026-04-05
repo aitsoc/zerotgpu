@@ -10,7 +10,7 @@ use proto_definitions::scheduler::{
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 use tonic::{Request, Response, Status};
 
-use crate::GlobalScheduler;
+use crate::{GlobalScheduler, SubmitJobRequest};
 
 #[derive(Clone)]
 pub struct SchedulerGrpcService<C: Clock = RealClock> {
@@ -52,16 +52,16 @@ impl<C: Clock> SchedulerControl for SchedulerGrpcService<C> {
         }
         let rx = self
             .scheduler
-            .submit(
-                &req.user_id,
-                &req.space_id,
+            .submit(SubmitJobRequest {
+                user_id: req.user_id,
+                space_id: req.space_id,
                 tier,
                 size,
-                req.duration_hint_secs,
-                req.image_ref,
-                req.env_vars,
-                req.secrets,
-            )
+                hint_secs: req.duration_hint_secs,
+                image_ref: req.image_ref,
+                env_vars: req.env_vars,
+                secrets: req.secrets,
+            })
             .await
             .map_err(|e| Status::resource_exhausted(e.to_string()))?;
         let cmd = rx

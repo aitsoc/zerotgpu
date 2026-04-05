@@ -23,7 +23,7 @@ pub enum PriorMode {
     LastFallback,
 }
 
-// ── Distribution Parameters ────────────────────────────────────────────────────────────────  
+// ── Distribution Parameters ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct LogNormalParams {
@@ -56,7 +56,7 @@ pub struct MixtureParams {
     pub pi: f64,
 }
 
-// ── Main Structure ────────────────────────────────────────────────────────────────       
+// ── Main Structure ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct PriorSelector {
@@ -117,8 +117,8 @@ impl PriorSelector {
         if self.sample_count <= 5 {
             if self.sample_count == 5 {
                 // Use first 5 samples' log mean to initialize CUSUM baseline
-                self.cusum_baseline = self.samples.iter().map(|x| x.ln()).sum::<f64>()
-                    / self.samples.len() as f64;
+                self.cusum_baseline =
+                    self.samples.iter().map(|x| x.ln()).sum::<f64>() / self.samples.len() as f64;
                 self.refit();
             }
             return false;
@@ -139,7 +139,7 @@ impl PriorSelector {
         }
 
         // Every 50 samples re-select distribution family
-        if self.sample_count % 50 == 0 {
+        if self.sample_count.is_multiple_of(50) {
             self.refit();
         }
 
@@ -160,7 +160,7 @@ impl PriorSelector {
     /// Sample mean (for cold start prior initialization).      
     pub fn sample_mean(&self) -> f64 {
         if self.samples.is_empty() {
-            return 30.0; // Global default prior        
+            return 30.0; // Global default prior
         }
         self.samples.iter().sum::<f64>() / self.samples.len() as f64
     }
@@ -324,12 +324,16 @@ impl PriorSelector {
 /// Standard normal CDF, using Abramowitz & Stegun approximation (error < 1.5e-7).
 fn normal_cdf(x: f64) -> f64 {
     let t = 1.0 / (1.0 + 0.2316419 * x.abs());
-    let poly = t * (0.319381530
-        + t * (-0.356563782
-            + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+    let poly = t
+        * (0.319381530
+            + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
     let pdf = (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt();
     let cdf = 1.0 - pdf * poly;
-    if x >= 0.0 { cdf } else { 1.0 - cdf }
+    if x >= 0.0 {
+        cdf
+    } else {
+        1.0 - cdf
+    }
 }
 
 /// Γ(x) approximation (Lanczos, x > 0.5, error < 1e-7).
@@ -339,14 +343,14 @@ fn gamma_approx(x: f64) -> f64 {
     }
     let g = 7.0;
     let c = [
-        0.99999999999980993,
+        0.999_999_999_999_809_9,
         676.5203681218851,
         -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
         12.507343278686905,
         -0.13857109526572012,
-        9.9843695780195716e-6,
+        9.984_369_578_019_572e-6,
         1.5056327351493116e-7,
     ];
     let x = x - 1.0;
@@ -385,11 +389,10 @@ mod tests {
         let mut sel = PriorSelector::default();
         // Generate lognormal samples (μ=3, σ=0.5 → mean ≈ 22)
         let samples = [
-            10.2, 14.5, 18.3, 20.1, 22.4, 24.7, 27.0, 30.5, 35.2, 40.1,
-            12.0, 16.0, 19.0, 21.0, 23.0, 25.0, 28.0, 32.0, 37.0, 42.0,
-            11.0, 15.0, 17.0, 20.5, 22.0, 26.0, 29.0, 33.0, 38.0, 44.0,
-            13.0, 16.5, 18.5, 21.5, 23.5, 25.5, 28.5, 31.0, 36.0, 41.0,
-            10.5, 14.0, 17.5, 20.0, 22.5, 24.0, 27.5, 31.5, 36.5, 43.0,
+            10.2, 14.5, 18.3, 20.1, 22.4, 24.7, 27.0, 30.5, 35.2, 40.1, 12.0, 16.0, 19.0, 21.0,
+            23.0, 25.0, 28.0, 32.0, 37.0, 42.0, 11.0, 15.0, 17.0, 20.5, 22.0, 26.0, 29.0, 33.0,
+            38.0, 44.0, 13.0, 16.5, 18.5, 21.5, 23.5, 25.5, 28.5, 31.0, 36.0, 41.0, 10.5, 14.0,
+            17.5, 20.0, 22.5, 24.0, 27.5, 31.5, 36.5, 43.0,
         ];
         for &s in &samples {
             sel.observe(s);
@@ -453,11 +456,9 @@ mod tests {
         let mut sel = PriorSelector::default();
         // Pareto samples (x_min=1, α=1.5)
         let samples = [
-            1.0, 1.1, 1.2, 1.5, 1.8, 2.0, 2.5, 3.0, 4.0, 5.0,
-            1.0, 1.1, 1.3, 1.6, 1.9, 2.2, 2.8, 3.5, 4.5, 6.0,
-            1.0, 1.2, 1.4, 1.7, 2.0, 2.3, 3.0, 4.0, 5.5, 8.0,
-            1.0, 1.1, 1.2, 1.4, 1.6, 2.1, 2.6, 3.2, 4.2, 7.0,
-            1.0, 1.1, 1.3, 1.5, 1.7, 2.0, 2.4, 3.1, 4.8, 10.0,
+            1.0, 1.1, 1.2, 1.5, 1.8, 2.0, 2.5, 3.0, 4.0, 5.0, 1.0, 1.1, 1.3, 1.6, 1.9, 2.2, 2.8,
+            3.5, 4.5, 6.0, 1.0, 1.2, 1.4, 1.7, 2.0, 2.3, 3.0, 4.0, 5.5, 8.0, 1.0, 1.1, 1.2, 1.4,
+            1.6, 2.1, 2.6, 3.2, 4.2, 7.0, 1.0, 1.1, 1.3, 1.5, 1.7, 2.0, 2.4, 3.1, 4.8, 10.0,
         ];
         for &s in &samples {
             sel.observe(s);

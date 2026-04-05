@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Enumerate current node's MIG devices.
 pub fn enumerate_mig_devices() -> Result<Vec<MigSlotInfo>, String> {
     use runtime_bridge::nvml::enumerate_mig_slices;
-    
+
     enumerate_mig_slices()
         .map(|slots| {
             slots
@@ -34,24 +34,24 @@ pub fn enumerate_mig_devices() -> Result<Vec<MigSlotInfo>, String> {
 /// 3. Return newly created MIG UUID
 pub fn create_mig_profile(gpu_index: u32, profile: MigProfile) -> Result<String, String> {
     let profile_str = profile.slice_name();
-    
+
     // Step 1: Create GPU instance
     let output = std::process::Command::new("nvidia-smi")
         .args(["mig", "-cgi", profile_str, "-C"])
         .arg(format!("{gpu_index}"))
         .output()
         .map_err(|e| format!("failed to execute nvidia-smi: {e}"))?;
-    
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("create GPU instance failed: {stderr}"));
     }
-    
+
     // Parse output to get GPU instance ID
     let stdout = String::from_utf8_lossy(&output.stdout);
     let gi_id = parse_gpu_instance_id(&stdout)
         .ok_or_else(|| "failed to parse GPU instance ID".to_string())?;
-    
+
     // Step 2: Create compute instance
     let output = std::process::Command::new("nvidia-smi")
         .args(["mig", "-cci", "-C"])
@@ -60,12 +60,12 @@ pub fn create_mig_profile(gpu_index: u32, profile: MigProfile) -> Result<String,
         .arg(gi_id.to_string())
         .output()
         .map_err(|e| format!("failed to execute nvidia-smi: {e}"))?;
-    
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("create compute instance failed: {stderr}"));
     }
-    
+
     // Step 3: Enumerate MIG devices to get newly created UUID
     let devices = enumerate_mig_devices()?;
     devices
@@ -87,12 +87,12 @@ pub fn destroy_mig_profile(gpu_index: u32, gi_id: u32, ci_id: u32) -> Result<(),
         .arg(ci_id.to_string())
         .output()
         .map_err(|e| format!("failed to execute nvidia-smi: {e}"))?;
-    
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("destroy compute instance failed: {stderr}"));
     }
-    
+
     // Step 2: Destroy GPU instance
     let output = std::process::Command::new("nvidia-smi")
         .args(["mig", "-dgi", "-C"])
@@ -101,12 +101,12 @@ pub fn destroy_mig_profile(gpu_index: u32, gi_id: u32, ci_id: u32) -> Result<(),
         .arg(gi_id.to_string())
         .output()
         .map_err(|e| format!("failed to execute nvidia-smi: {e}"))?;
-    
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("destroy GPU instance failed: {stderr}"));
     }
-    
+
     Ok(())
 }
 
@@ -117,23 +117,23 @@ pub fn reset_gpu(gpu_index: u32) -> Result<(), String> {
         .args(["-i", &gpu_index.to_string(), "-mig", "0"])
         .output()
         .map_err(|e| format!("failed to execute nvidia-smi: {e}"))?;
-    
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("disable MIG mode failed: {stderr}"));
     }
-    
+
     // Re-enable MIG mode
     let output = std::process::Command::new("nvidia-smi")
         .args(["-i", &gpu_index.to_string(), "-mig", "1"])
         .output()
         .map_err(|e| format!("failed to execute nvidia-smi: {e}"))?;
-    
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("enable MIG mode failed: {stderr}"));
     }
-    
+
     Ok(())
 }
 
@@ -146,20 +146,20 @@ pub fn reset_gpu(gpu_index: u32) -> Result<(), String> {
 pub fn apply_mig_layout(gpu_index: u32, layout: &MigLayout) -> Result<Vec<String>, String> {
     // Step 1: Reset GPU
     reset_gpu(gpu_index)?;
-    
+
     // Step 2: Create large slices
     let mut uuids = Vec::new();
     for _ in 0..layout.large_slices {
         let uuid = create_mig_profile(gpu_index, MigProfile::Large3g)?;
         uuids.push(uuid);
     }
-    
+
     // Step 3: Create xlarge slices
     for _ in 0..layout.xlarge_slices {
         let uuid = create_mig_profile(gpu_index, MigProfile::XLarge7g)?;
         uuids.push(uuid);
     }
-    
+
     Ok(uuids)
 }
 

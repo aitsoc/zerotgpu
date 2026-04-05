@@ -100,12 +100,7 @@ impl WorkerSupervisor {
     }
 
     pub async fn restart_count(&self) -> u32 {
-        self.inner
-            .read()
-            .await
-            .values()
-            .map(|s| s.restarts)
-            .sum()
+        self.inner.read().await.values().map(|s| s.restarts).sum()
     }
 
     pub async fn total_workers(&self) -> usize {
@@ -120,7 +115,9 @@ impl WorkerSupervisor {
             let current_exe = current_exe.clone();
             let uds_root = uds_root.clone();
             tokio::spawn(async move {
-                supervisor.run_worker_loop(worker, current_exe, uds_root).await;
+                supervisor
+                    .run_worker_loop(worker, current_exe, uds_root)
+                    .await;
             });
         }
         Ok(())
@@ -141,11 +138,16 @@ impl WorkerSupervisor {
             let start = Instant::now();
             let child = Command::new(&current_exe)
                 .arg("--worker-process")
-                .arg("--worker-id").arg(worker.worker_id.to_string())
-                .arg("--slice-id").arg(&worker.slice_id)
-                .arg("--socket-path").arg(&worker.socket_path)
-                .arg("--cuda-visible-devices").arg(&worker.cuda_visible_devices)
-                .arg("--uds-root").arg(&uds_root)
+                .arg("--worker-id")
+                .arg(worker.worker_id.to_string())
+                .arg("--slice-id")
+                .arg(&worker.slice_id)
+                .arg("--socket-path")
+                .arg(&worker.socket_path)
+                .arg("--cuda-visible-devices")
+                .arg(&worker.cuda_visible_devices)
+                .arg("--uds-root")
+                .arg(&uds_root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -171,7 +173,8 @@ impl WorkerSupervisor {
                     self.mark_exited(worker.worker_id, reason, uptime).await;
                 }
                 Err(_) => {
-                    self.mark_exited(worker.worker_id, WorkerExitReason::Crash, 0.0).await;
+                    self.mark_exited(worker.worker_id, WorkerExitReason::Crash, 0.0)
+                        .await;
                 }
             }
         }
@@ -251,7 +254,9 @@ mod tests {
         supervisor.mark_started(1, Some(42)).await;
         assert_eq!(supervisor.healthy_workers().await, 1);
 
-        supervisor.mark_exited(1, WorkerExitReason::Crash, 0.1).await;
+        supervisor
+            .mark_exited(1, WorkerExitReason::Crash, 0.1)
+            .await;
         let summary = supervisor.summaries().await.remove(0);
         assert!(!summary.healthy);
         assert_eq!(summary.restarts, 1);
@@ -265,13 +270,17 @@ mod tests {
         supervisor.mark_started(2, Some(100)).await;
 
         // First crash
-        supervisor.mark_exited(2, WorkerExitReason::Crash, 0.1).await;
+        supervisor
+            .mark_exited(2, WorkerExitReason::Crash, 0.1)
+            .await;
         let s1 = supervisor.summaries().await.remove(0);
         assert!(s1.backoff_secs > WorkerSupervisor::INIT_BACKOFF_SECS);
 
         supervisor.mark_started(2, Some(101)).await;
         // Second crash
-        supervisor.mark_exited(2, WorkerExitReason::Crash, 0.1).await;
+        supervisor
+            .mark_exited(2, WorkerExitReason::Crash, 0.1)
+            .await;
         let s2 = supervisor.summaries().await.remove(0);
         assert!(s2.backoff_secs >= s1.backoff_secs);
     }
@@ -283,11 +292,15 @@ mod tests {
         supervisor.mark_started(3, Some(200)).await;
         // Crash a few times first
         for _ in 0..3 {
-            supervisor.mark_exited(3, WorkerExitReason::Crash, 0.1).await;
+            supervisor
+                .mark_exited(3, WorkerExitReason::Crash, 0.1)
+                .await;
             supervisor.mark_started(3, Some(201)).await;
         }
         // Run normally for 10s then exit
-        supervisor.mark_exited(3, WorkerExitReason::NormalCompletion, 10.0).await;
+        supervisor
+            .mark_exited(3, WorkerExitReason::NormalCompletion, 10.0)
+            .await;
         let s = supervisor.summaries().await.remove(0);
         assert_eq!(s.backoff_secs, WorkerSupervisor::INIT_BACKOFF_SECS);
     }
@@ -297,7 +310,9 @@ mod tests {
         let workers = vec![make_worker(4)];
         let supervisor = WorkerSupervisor::new(&workers);
         supervisor.mark_started(4, Some(300)).await;
-        supervisor.mark_exited(4, WorkerExitReason::Sigterm, 5.0).await;
+        supervisor
+            .mark_exited(4, WorkerExitReason::Sigterm, 5.0)
+            .await;
         let s = supervisor.summaries().await.remove(0);
         assert_eq!(s.last_exit_reason, WorkerExitReason::Sigterm);
         assert!(s.last_exit_at.is_some());
