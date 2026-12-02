@@ -198,7 +198,7 @@ workloads must import the pinned official `spaces` package and follow
 
 ## License
 
-Apache License 2.0
+MIT License. See [LICENSE](../LICENSE).
 
 ## Contributing
 

@@ -868,3 +868,8 @@ The repository includes both code and design documentation:
 ## Summary
 
 ZeroTGPU is not a toy queue and not yet a finished production GPU platform. It sits in the middle: a serious systems prototype that already implements distributed coordination, policy-aware scheduling, realistic execution boundaries, and end-to-end observability. The codebase is structured so the remaining work can focus on hardening runtime backends rather than rebuilding the control plane.
+
+## License
+
+Licensed under the [MIT License](LICENSE). Third-party vendored components
+retain their own licenses (e.g. `spaces-0.52.0.dev5/` is Apache-2.0).
