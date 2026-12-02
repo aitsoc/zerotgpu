@@ -2,6 +2,7 @@
 name = "api-gateway"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -14,6 +15,7 @@ jsonwebtoken.workspace = true
 proto-definitions = { path = "../proto-definitions" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 shared-utils = { path = "../shared-utils" }
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -21,6 +23,7 @@ tonic.workspace = true
 tikv-client.workspace = true
 tower.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 global-scheduler = { path = "../global-scheduler" }

@@ -1,9 +1,10 @@
-/// GPU metric collection and MIG enumeration.
+/// GPU metric collection and schedulable GPU inventory.
 ///
 /// Strategy:
 ///   - High-frequency sampling (utilization, memory) → nvml-wrapper (~10μs, feature = "gpu")
-///   - MIG UUID enumeration → nvidia-smi parsing (~50ms, called at startup/reconfiguration)
-///   - No-GPU environment (CI) → Both paths return zero values/empty lists, no panic
+///   - MIG UUID enumeration → read-only nvidia-smi parsing during startup
+///   - Exclusive full-GPU inventory → NVML model, capacity, and GPU UUID
+///   - Missing NVML/device/command errors are surfaced to production callers
 use anyhow::Result;
 
 // ── Public Types (exist regardless of gpu feature) ──────────────────────────────
@@ -37,12 +38,18 @@ pub struct AggregatedGpuStats {
 
 #[derive(Debug, Clone)]
 pub struct MigSlotInfo {
-    /// "3g.71gb" or "7g.141gb"
+    /// NVIDIA-reported MIG profile, or "full-gpu" for an exclusive physical GPU.
     pub profile: String,
-    /// Slice index within same profile (0-based)
+    /// Physical GPU model reported by NVML or the `nvidia-smi -L` parent header.
+    pub gpu_model: String,
+    /// Physical GPU index from `nvidia-smi -L`.
+    pub gpu_index: u32,
+    /// MIG device index within the physical GPU, or zero for a full GPU.
     pub index: usize,
-    /// Format: "MIG-GPU-00000000-0000-0000-0000-000000000000/0/0"
+    /// NVIDIA-assigned GPU or MIG UUID; never synthesize this value.
     pub uuid: String,
+    /// False only when this entry is an exclusive whole physical GPU.
+    pub is_mig: bool,
 }
 
 // ── nvml-wrapper Path (feature = "gpu") ─────────────────────────────────────
@@ -83,19 +90,33 @@ mod nvml_impl {
             })
         }
 
+        pub fn device_memory_total_mb(&self, index: u32) -> Result<u64> {
+            let device = self.nvml.device_by_index(index)?;
+            Ok(device.memory_info()?.total / 1_048_576)
+        }
+
         /// Query if MIG mode is enabled.
         /// nvml-wrapper 0.10 does not expose is_mig_mode_enabled; fall back to
         /// a lightweight nvidia-smi probe so the rest of the feature works.
-        pub fn is_mig_enabled(&self, _index: u32) -> Result<bool> {
+        pub fn is_mig_enabled(&self, index: u32) -> Result<bool> {
             let out = std::process::Command::new("nvidia-smi")
-                .args(["--query-gpu=mig.mode.current", "--format=csv,noheader"])
-                .output();
-            match out {
-                Ok(o) if o.status.success() => {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    Ok(s.lines().next().unwrap_or("").trim() == "Enabled")
-                }
-                _ => Ok(false),
+                .args([
+                    "-i",
+                    &index.to_string(),
+                    "--query-gpu=mig.mode.current",
+                    "--format=csv,noheader",
+                ])
+                .output()?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "nvidia-smi MIG mode query failed for GPU {index}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            match String::from_utf8_lossy(&out.stdout).trim() {
+                "Enabled" => Ok(true),
+                "Disabled" | "N/A" | "Not Supported" => Ok(false),
+                value => anyhow::bail!("unexpected MIG mode for GPU {index}: {value}"),
             }
         }
 
@@ -208,6 +229,10 @@ impl NvmlHandle {
         Ok(GpuStats::default())
     }
 
+    pub fn device_memory_total_mb(&self, _index: u32) -> Result<u64> {
+        Ok(0)
+    }
+
     pub fn is_mig_enabled(&self, _index: u32) -> Result<bool> {
         Ok(false)
     }
@@ -245,49 +270,150 @@ pub fn sample_all_gpus() -> Result<AggregatedGpuStats> {
     anyhow::bail!("gpu feature not enabled — no NVML available")
 }
 
-// ── nvidia-smi Path (MIG UUID Enumeration) ──────────────────────
+// ── GPU Inventory (NVML + Read-Only nvidia-smi) ─────────────────
 
-/// Enumerate all MIG slices on the current node.
+/// Enumerate schedulable GPU resources on every physical GPU in the node.
 ///
-/// Implementation Strategy:    
-///   1. nvml-wrapper confirm MIG mode is enabled (avoid meaningless smi calls)
-///   2. `nvidia-smi -L` parse MIG UUID (nvml-wrapper 0.10 does not wrap this API)
+/// MIG layouts are provisioned by the NVIDIA GPU Operator. This function is
+/// read-only: it does not enable MIG or create/destroy GPU instances. A physical
+/// GPU is exposed as an exclusive full-GPU resource only when MIG is disabled;
+/// a MIG-enabled parent is never also exposed as a full-GPU resource.
 ///
-/// In non-GPU environments, return an empty list without returning an error.
+/// Returns an empty list when NVML is available but reports no devices. NVML
+/// initialization and inventory command failures are returned to the caller.
 pub fn enumerate_mig_slices() -> Result<Vec<MigSlotInfo>> {
     let handle = NvmlHandle::init()?;
-    if !handle.is_mig_enabled(0).unwrap_or(false) {
+    let device_count = handle.device_count()?;
+    if device_count == 0 {
         return Ok(vec![]);
     }
-    let output = std::process::Command::new("nvidia-smi").arg("-L").output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            parse_mig_uuids(&text)
+    let mut mig_enabled = std::collections::HashSet::new();
+    for gpu_index in 0..device_count {
+        if handle.is_mig_enabled(gpu_index)? {
+            mig_enabled.insert(gpu_index);
         }
-        _ => Ok(vec![]),
     }
-}
-
-/// Parse `nvidia-smi -L` output, extract MIG slice information.
-///
-/// Target line format (H200 example):
-/// ```text
-///   MIG 3g.71gb     Device  0: (UUID: MIG-GPU-00000000-0000-0000-0000-000000000000/0/0)
-///   MIG 7g.141gb    Device  0: (UUID: MIG-GPU-00000000-0000-0000-0000-000000000000/6/0)
-/// ```
-fn parse_mig_uuids(text: &str) -> Result<Vec<MigSlotInfo>> {
-    // Match: profile (e.g. 3g.71gb), index (Device N), UUID
-    let re = regex::Regex::new(r"MIG\s+([\w.]+)\s+Device\s+(\d+)[^(]*\(UUID:\s*(MIG-[^)]+)\)")?;
     let mut slots = Vec::new();
-    for cap in re.captures_iter(text) {
+    if !mig_enabled.is_empty() {
+        let output = std::process::Command::new("nvidia-smi")
+            .arg("-L")
+            .output()?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "nvidia-smi MIG enumeration failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        slots.extend(
+            parse_mig_uuids(&text)?
+                .into_iter()
+                .filter(|slot| mig_enabled.contains(&slot.gpu_index)),
+        );
+    }
+    for gpu_index in 0..device_count {
+        if mig_enabled.contains(&gpu_index) {
+            continue;
+        }
+        let gpu_model = handle.device_name(gpu_index)?;
+        let memory_total_mb = handle.device_memory_total_mb(gpu_index)?;
+        if !is_supported_full_gpu(&gpu_model, memory_total_mb) {
+            continue;
+        }
         slots.push(MigSlotInfo {
-            profile: cap[1].trim().to_string(),
-            index: cap[2].parse().unwrap_or(0),
-            uuid: cap[3].trim().to_string(),
+            profile: "full-gpu".into(),
+            gpu_model,
+            gpu_index,
+            index: 0,
+            uuid: handle.device_uuid(gpu_index)?,
+            is_mig: false,
         });
     }
+    slots.sort_by(|left, right| {
+        left.gpu_index
+            .cmp(&right.gpu_index)
+            .then_with(|| left.index.cmp(&right.index))
+    });
     Ok(slots)
+}
+
+const FULL_GPU_MIN_MEMORY_MB: u64 = 90_000;
+
+fn is_supported_full_gpu(gpu_model: &str, memory_total_mb: u64) -> bool {
+    gpu_model == "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+        && memory_total_mb >= FULL_GPU_MIN_MEMORY_MB
+}
+
+/// Parse `nvidia-smi -L` output, retaining the physical GPU index and real UUID.
+fn parse_mig_uuids(text: &str) -> Result<Vec<MigSlotInfo>> {
+    let gpu_re = regex::Regex::new(r"^\s*GPU\s+(\d+):\s+(.+?)\s+\(UUID:")?;
+    let mig_re =
+        regex::Regex::new(r"MIG\s+([\w.]+)\s+Device\s+(\d+)[^(]*\(UUID:\s*(MIG-[^)\s]+)\)")?;
+    let mut slots = Vec::new();
+    let mut gpu = None;
+    for line in text.lines() {
+        if let Some(cap) = gpu_re.captures(line) {
+            gpu = Some((cap[1].parse::<u32>()?, cap[2].trim().to_string()));
+        }
+        if let Some(cap) = mig_re.captures(line) {
+            let (gpu_index, gpu_model) = gpu.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("MIG device listed before its physical GPU header")
+            })?;
+            slots.push(MigSlotInfo {
+                profile: cap[1].trim().to_string(),
+                gpu_model: gpu_model.clone(),
+                gpu_index: *gpu_index,
+                index: cap[2].parse()?,
+                uuid: cap[3].trim().to_string(),
+                is_mig: true,
+            });
+        }
+    }
+    Ok(slots)
+}
+
+#[cfg(test)]
+mod mig_parser_tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_uuids_across_multiple_physical_gpus() {
+        let output = "\
+GPU 0: NVIDIA RTX PRO 6000 Blackwell Server Edition (UUID: GPU-parent-0)
+  MIG 2g.48gb     Device  0: (UUID: MIG-GPU-parent-0/1/0)
+GPU 2: NVIDIA RTX PRO 6000 Blackwell Server Edition (UUID: GPU-parent-2)
+  MIG 4g.96gb     Device  3: (UUID: MIG-GPU-parent-2/4/0)
+";
+        let devices = parse_mig_uuids(output).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].profile, "2g.48gb");
+        assert_eq!(
+            devices[0].gpu_model,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+        );
+        assert_eq!(devices[0].gpu_index, 0);
+        assert_eq!(devices[0].index, 0);
+        assert_eq!(devices[0].uuid, "MIG-GPU-parent-0/1/0");
+        assert!(devices[0].is_mig);
+        assert_eq!(devices[1].profile, "4g.96gb");
+        assert_eq!(devices[1].gpu_index, 2);
+        assert_eq!(devices[1].index, 3);
+        assert!(devices[1].is_mig);
+    }
+
+    #[test]
+    fn rejects_mig_entry_without_parent_gpu_header() {
+        let output = "  MIG 2g.48gb Device 0: (UUID: MIG-GPU-parent/1/0)";
+        assert!(parse_mig_uuids(output).is_err());
+    }
+
+    #[test]
+    fn full_gpu_admission_requires_supported_model_and_capacity() {
+        let model = "NVIDIA RTX PRO 6000 Blackwell Server Edition";
+        assert!(is_supported_full_gpu(model, FULL_GPU_MIN_MEMORY_MB));
+        assert!(!is_supported_full_gpu(model, FULL_GPU_MIN_MEMORY_MB - 1));
+        assert!(!is_supported_full_gpu("NVIDIA H200 SXM", 141_000));
+    }
 }
 
 /// High-frequency sampling entry: prefer nvml-wrapper, fallback to nvidia-smi parsing on failure.

@@ -35,7 +35,7 @@ impl CacheKey {
         hasher.update(arch.as_bytes());
         hasher.update(b"\x00");
         hasher.update(quant_config.as_bytes());
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = crate::hex_encode(hasher.finalize());
         Self(hash[..16].to_string()) // Take first 16 chars, sufficient for uniqueness
     }
 
@@ -186,8 +186,8 @@ impl L2Cache {
 #[cfg(feature = "s3")]
 mod l3_impl {
     use super::*;
-    use aws_sdk_s3::primitives::ByteStream;
     use aws_sdk_s3::Client as S3Client;
+    use aws_sdk_s3::primitives::ByteStream;
 
     pub struct L3Cache {
         client: S3Client,
@@ -247,7 +247,6 @@ mod l3_impl {
                 .await?;
             Ok(())
         }
-
     }
 }
 
@@ -450,7 +449,7 @@ mod tests {
 
         cache.materialize_local(&k1, b"aaaaaaaaaaaaaaaaaaa"); // 19 bytes
         cache.materialize_local(&k2, b"bbbbbbbbbbbbbbbbbbb"); // 19 bytes
-                                                              // Third one triggers eviction (19+19+19 > 50)
+        // Third one triggers eviction (19+19+19 > 50)
         cache.materialize_local(&k3, b"ccccccccccccccccccc"); // 19 bytes
 
         // k1 should be evicted (oldest)

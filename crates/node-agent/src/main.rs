@@ -7,7 +7,7 @@ use node_agent::worker_pool::WorkerPool;
 use node_agent::worker_supervisor::WorkerSupervisor;
 use proto_definitions::scheduler::node_execution_server::NodeExecutionServer;
 use shared_utils::{
-    config::{load_config_or_default, NodeAgentConfig},
+    config::{NodeAgentConfig, load_config_or_default},
     graceful_shutdown::GracefulShutdown,
     metrics::Metrics,
     tracing_support,
@@ -27,14 +27,22 @@ async fn main() {
         run_worker_process_from_args(&args).await;
         return;
     }
-    let config: NodeAgentConfig = load_config_or_default(
-        std::env::var("ZEROTGPU_NODE_AGENT_CONFIG").ok().as_deref(),
-    )
-    .expect("load node-agent config");
+    let config: NodeAgentConfig =
+        load_config_or_default(std::env::var("ZEROTGPU_NODE_AGENT_CONFIG").ok().as_deref())
+            .expect("load node-agent config");
+    config
+        .grpc_tls
+        .validate_client_config()
+        .expect("validate node-agent gRPC mTLS client identity");
     let shutdown = GracefulShutdown::new(30);
     let signal_task = shutdown.install_signal_task();
     let metrics = Metrics::new("zerogpu_node_agent");
-    let pool = Arc::new(Mutex::new(WorkerPool::with_uds_root(&config.uds_root)));
+    let mig_devices =
+        node_agent::mig::enumerate_mig_devices().expect("discover NVIDIA GPU inventory");
+    let pool = Arc::new(Mutex::new(
+        WorkerPool::from_mig_devices(&config.uds_root, mig_devices)
+            .expect("node requires at least one supported GPU resource"),
+    ));
     let workers = pool.lock().await.workers();
     let supervisor = WorkerSupervisor::new(&workers);
     let available = pool.lock().await.available();
@@ -50,7 +58,7 @@ async fn main() {
         .parse()
         .expect("valid join addr");
     let chitchat_id = chitchat::ChitchatId {
-        node_id: config.node_id.clone(),
+        node_id: Arc::from(config.node_id.clone()),
         generation_id: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -61,10 +69,14 @@ async fn main() {
         chitchat_id,
         listen_addr: gossip_addr,
         seed_nodes: config.chitchat_seeds.clone(),
+        extra_cluster_ids: Default::default(),
         failure_detector_config: chitchat::FailureDetectorConfig::default(),
         cluster_id: "default-cluster".into(),
         gossip_interval: std::time::Duration::from_millis(500),
-        marked_for_deletion_grace_period: 10000,
+        marked_for_deletion_grace_period: std::time::Duration::from_millis(10000),
+        catchup_callback: None,
+        extra_liveness_predicate: None,
+        protocol_version: chitchat::ProtocolVersion::V0,
     };
     let transport = chitchat::transport::UdpTransport;
     let chitchat_handle = chitchat::spawn_chitchat(chitchat_config, vec![], &transport)
@@ -81,6 +93,10 @@ async fn main() {
     ));
 
     let image_manager = Arc::new(node_agent::image_manager::ImageManager::default());
+    let device_access = Arc::new(
+        node_agent::device_access::DeviceAccessController::new()
+            .expect("initialize rootful cgroup v2 GPU device enforcement"),
+    );
 
     // Reaper for stale containers (every 5 minutes)
     let reaper = Arc::new(node_agent::reaper::Reaper::new(Duration::from_secs(300)));
@@ -89,23 +105,15 @@ async fn main() {
         reaper_clone.run_forever().await;
     });
 
-    // Dynamic MIG Controller
-    let mig_controller = Arc::new(node_agent::mig_controller::MigController::new(
-        pool.clone(),
-        scheduler_endpoint.clone(),
-        config.gpu_index,
-    ));
-    let mig_clone = mig_controller.clone();
-    let mig_handle = tokio::spawn(async move {
-        mig_clone.run_forever().await;
-    });
-
     let service = NodeExecutionService::new(
         pool.clone(),
         image_manager,
         scheduler_endpoint,
         config.runtime.clone(),
-    );
+    )
+    .with_node_id(config.node_id.clone())
+    .with_device_access(device_access)
+    .with_grpc_tls(config.grpc_tls.clone());
     let addr: SocketAddr = config
         .execution_bind_addr
         .parse()
@@ -128,21 +136,22 @@ async fn main() {
             .await
             .expect("serve node-agent metrics");
     });
-    let service = NodeExecutionServer::new(service);
+    let node_auth = config.grpc_tls.clone();
+    let service = tonic::service::interceptor::InterceptedService::new(
+        NodeExecutionServer::new(service),
+        move |request| node_auth.authenticate_peer(request),
+    );
     let shutdown_watch = shutdown.clone();
     let pool_shutdown = pool.clone();
     let shutdown_coordinator = tokio::spawn(async move {
         shutdown_watch.wait_for_shutdown().await;
         info!("shutdown requested, draining node-agent resources");
         pool_shutdown.lock().await.drain_all();
-        shutdown_watch.delay_before_exit(Duration::from_secs(2)).await;
         shutdown_watch
-            .cancel_services(vec![
-                heartbeat_handle,
-                reaper_handle,
-                mig_handle,
-                metrics_handle,
-            ])
+            .delay_before_exit(Duration::from_secs(2))
+            .await;
+        shutdown_watch
+            .cancel_services(vec![heartbeat_handle, reaper_handle, metrics_handle])
             .await;
         info!("node-agent graceful shutdown complete");
     });
@@ -152,7 +161,17 @@ async fn main() {
         config.node_id, config.uds_root, available
     );
     let grpc_shutdown = shutdown.clone();
-    Server::builder()
+    let mut grpc_server = Server::builder();
+    if let Some(tls) = config
+        .grpc_tls
+        .server_tls_config_for_bind_addr(&addr)
+        .expect("validate node-agent gRPC transport")
+    {
+        grpc_server = grpc_server
+            .tls_config(tls)
+            .expect("configure node-agent gRPC mTLS");
+    }
+    grpc_server
         .add_service(service)
         .serve_with_shutdown(addr, async move {
             grpc_shutdown.wait_for_shutdown().await;

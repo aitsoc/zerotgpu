@@ -7,6 +7,8 @@ FROM nvidia/cuda:12.1.0-runtime-ubuntu22.04 as base
 RUN apt-get update && apt-get install -y \
     curl \
     build-essential \
+    clang \
+    llvm \
     pkg-config \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -31,6 +33,9 @@ RUN apt-get update && apt-get install -y \
     python3-pip \
     ca-certificates \
     libssl3 \
+    podman \
+    crun \
+    fuse-overlayfs \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python packages
@@ -38,8 +43,6 @@ RUN pip3 install --no-cache-dir \
     torch==2.1.0 \
     numpy \
     pillow
-
-RUN useradd -m -u 1000 zerotgpu
 
 WORKDIR /app
 
@@ -52,9 +55,10 @@ RUN chmod +x /app/python_worker.py
 
 # Create directories
 RUN mkdir -p /tmp/zerotgpu/checkpoints /tmp/zerotgpu/aot-cache && \
-    chown -R zerotgpu:zerotgpu /app /tmp/zerotgpu
+    mkdir -p /var/lib/containers/storage /run/containers
 
-USER zerotgpu
+# Root is required for cgroup v2 BPF attachment, cgroup process migration,
+# and rootful Podman. The Kubernetes deployment must run this container privileged.
 
 # gRPC execution port
 EXPOSE 50052

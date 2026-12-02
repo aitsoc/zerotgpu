@@ -4,11 +4,11 @@ use std::sync::Arc;
 use axum::Router;
 use gittins_engine::RealClock;
 use global_scheduler::tikv_raft::RaftServiceHandler;
-use global_scheduler::{http, service::SchedulerGrpcService, GlobalScheduler};
+use global_scheduler::{GlobalScheduler, http, service::SchedulerGrpcService};
 use proto_definitions::scheduler::raft_service_server::RaftServiceServer;
 use proto_definitions::scheduler::scheduler_control_server::SchedulerControlServer;
 use shared_utils::{
-    config::{load_config_or_default, SchedulerConfig, StateBackend},
+    config::{SchedulerConfig, StateBackend, load_config_or_default},
     graceful_shutdown::GracefulShutdown,
     tracing_support,
 };
@@ -17,10 +17,13 @@ use tonic::transport::Server;
 #[tokio::main]
 async fn main() {
     tracing_support::init("global-scheduler");
-    let config: SchedulerConfig = load_config_or_default(
-        std::env::var("ZEROTGPU_SCHEDULER_CONFIG").ok().as_deref(),
-    )
-    .expect("load scheduler config");
+    let config: SchedulerConfig =
+        load_config_or_default(std::env::var("ZEROTGPU_SCHEDULER_CONFIG").ok().as_deref())
+            .expect("load scheduler config");
+    config
+        .grpc_tls
+        .validate_client_config()
+        .expect("validate scheduler gRPC mTLS client identity");
     let shutdown = GracefulShutdown::new(30);
     let signal_task = shutdown.install_signal_task();
     let addr: SocketAddr = config.grpc_bind_addr.parse().expect("valid bind addr");
@@ -66,6 +69,7 @@ async fn main() {
             config.raft_node_id,
             node_endpoints,
             tikv_client,
+            config.grpc_tls.clone(),
         )
         .await
         .expect("initialize openraft manager");
@@ -84,7 +88,14 @@ async fn main() {
         });
         start_metrics_server(metrics_addr, metrics_app, shutdown.clone()).await;
 
-        start_grpc_server(addr, scheduler, Some(raft), shutdown.clone()).await;
+        start_grpc_server(
+            addr,
+            scheduler,
+            Some(raft),
+            config.grpc_tls.clone(),
+            shutdown.clone(),
+        )
+        .await;
     } else {
         let scheduler = Arc::new(scheduler_obj);
         tokio::spawn(GlobalScheduler::run_loop(scheduler.clone()));
@@ -94,7 +105,14 @@ async fn main() {
         });
         start_metrics_server(metrics_addr, metrics_app, shutdown.clone()).await;
 
-        start_grpc_server(addr, scheduler, None, shutdown.clone()).await;
+        start_grpc_server(
+            addr,
+            scheduler,
+            None,
+            config.grpc_tls.clone(),
+            shutdown.clone(),
+        )
+        .await;
     }
     signal_task.abort();
 }
@@ -117,21 +135,48 @@ async fn start_metrics_server(addr: SocketAddr, app: Router, shutdown: GracefulS
 async fn start_grpc_server<C: gittins_engine::Clock + 'static>(
     addr: SocketAddr,
     scheduler: Arc<GlobalScheduler<C>>,
-    raft: Option<openraft::Raft<global_scheduler::coordination::TypeConfig>>,
+    raft: Option<
+        openraft::Raft<
+            global_scheduler::coordination::TypeConfig,
+            global_scheduler::tikv_raft::TiKVRaftStore,
+        >,
+    >,
+    grpc_tls: shared_utils::config::GrpcTlsConfig,
     shutdown: GracefulShutdown,
 ) {
-    let mut builder = Server::builder().add_service(SchedulerControlServer::new(
-        SchedulerGrpcService::new(scheduler),
-    ));
-
-    if let Some(r) = raft {
-        builder = builder.add_service(RaftServiceServer::new(RaftServiceHandler { raft: r }));
+    let mut builder = Server::builder();
+    if let Some(tls) = grpc_tls
+        .server_tls_config_for_bind_addr(&addr)
+        .expect("validate scheduler gRPC transport")
+    {
+        builder = builder
+            .tls_config(tls)
+            .expect("configure scheduler gRPC mTLS");
     }
-
-    builder
-        .serve_with_shutdown(addr, async move {
-            shutdown.wait_for_shutdown().await;
-        })
-        .await
-        .expect("serve scheduler grpc");
+    let scheduler_auth = grpc_tls.clone();
+    let scheduler_service = tonic::service::interceptor::InterceptedService::new(
+        SchedulerControlServer::new(SchedulerGrpcService::new(scheduler)),
+        move |request| scheduler_auth.authenticate_peer(request),
+    );
+    let shutdown_signal = async move {
+        shutdown.wait_for_shutdown().await;
+    };
+    if let Some(raft) = raft {
+        let raft_auth = grpc_tls.clone();
+        builder
+            .add_service(scheduler_service)
+            .add_service(tonic::service::interceptor::InterceptedService::new(
+                RaftServiceServer::new(RaftServiceHandler { raft }),
+                move |request| raft_auth.authenticate_peer(request),
+            ))
+            .serve_with_shutdown(addr, shutdown_signal)
+            .await
+            .expect("serve scheduler grpc");
+    } else {
+        builder
+            .add_service(scheduler_service)
+            .serve_with_shutdown(addr, shutdown_signal)
+            .await
+            .expect("serve scheduler grpc");
+    }
 }

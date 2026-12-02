@@ -18,6 +18,17 @@ spec:
         {{- include "zerotgpu.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: gateway
     spec:
+      volumes:
+      - name: grpc-tls
+        secret:
+          secretName: {{ required "gateway.grpcTls.existingSecret is required for gRPC mTLS" .Values.gateway.grpcTls.existingSecret | quote }}
+          items:
+          - key: {{ .Values.gateway.grpcTls.caKey | quote }}
+            path: ca.crt
+          - key: {{ .Values.gateway.grpcTls.certificateKey | quote }}
+            path: tls.crt
+          - key: {{ .Values.gateway.grpcTls.privateKeyKey | quote }}
+            path: tls.key
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -46,10 +57,39 @@ spec:
         resources:
           {{- toYaml .Values.gateway.resources | nindent 10 }}
         env:
-        - name: SCHEDULER_ENDPOINT
-          value: "http://{{ include "zerotgpu.fullname" . }}-scheduler:{{ .Values.scheduler.service.port }}"
+        - name: ZEROTGPU_GATEWAY_BIND_ADDR
+          value: "0.0.0.0:8080"
+        - name: ZEROTGPU_SCHEDULER_ENDPOINT
+          value: "https://{{ include "zerotgpu.fullname" . }}-scheduler:{{ .Values.scheduler.service.port }}"
+        - name: ZEROTGPU_GRPC_MTLS_ENABLED
+          value: "true"
+        - name: ZEROTGPU_GRPC_CA_CERT_PATH
+          value: /var/run/zerotgpu/grpc-tls/ca.crt
+        - name: ZEROTGPU_GRPC_IDENTITY_CERT_PATH
+          value: /var/run/zerotgpu/grpc-tls/tls.crt
+        - name: ZEROTGPU_GRPC_IDENTITY_KEY_PATH
+          value: /var/run/zerotgpu/grpc-tls/tls.key
+        - name: ZEROTGPU_GRPC_SCHEDULER_SERVER_NAME
+          value: {{ .Values.gateway.grpcTls.schedulerServerName | quote }}
+        - name: ZEROTGPU_GRPC_NODE_AGENT_SERVER_NAME
+          value: {{ .Values.gateway.grpcTls.nodeAgentServerName | quote }}
+        - name: ZEROTGPU_DEVICE_API_BASE_URL
+          value: {{ .Values.gateway.deviceApi.baseUrl | quote }}
+        - name: ZEROTGPU_DEVICE_API_MAX_DURATION_SECS
+          value: {{ .Values.gateway.deviceApi.maxDurationSeconds | quote }}
+        {{ with .Values.gateway.deviceApi.signingSecret.existingSecret }}
+        - name: ZEROTGPU_DEVICE_API_SIGNING_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: {{ . | quote }}
+              key: {{ $.Values.gateway.deviceApi.signingSecret.key | quote }}
+        {{ end }}
         - name: RUST_LOG
           value: "info"
+        volumeMounts:
+        - name: grpc-tls
+          mountPath: /var/run/zerotgpu/grpc-tls
+          readOnly: true
       {{- with .Values.gateway.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -1,6 +1,16 @@
 # ZeroTGPU
 
-ZeroTGPU is a Rust-based distributed GPU scheduling and execution prototype for multi-tenant inference workloads. It turns the ideas described in [ARCHITECTURE_v4_FINAL.md](/Users/offsec/Desktop/ZeroTGPU/ARCHITECTURE_v4_FINAL.md) and [ALGORITHM.md](/Users/offsec/Desktop/ZeroTGPU/ALGORITHM.md) into a working control plane with realistic execution, observability, and state-management paths.
+ZeroTGPU is a Rust-based distributed GPU scheduling and execution prototype.
+Its current implementation is **not yet HF ZeroGPU-compatible** and must not be
+presented as supporting the full Hugging Face Space runtime. The normative
+target, evidence limits, gap analysis, and phased acceptance gates are in
+[HF_ZEROGPU_COMPAT_SPEC.md](docs/HF_ZEROGPU_COMPAT_SPEC.md); the selected
+Plombir/ZeroTGPU ownership boundary is in
+[ADR-0001](../../docs/decisions/0001-zero-space-runtime-ownership.md).
+
+The current codebase is a Cargo workspace with an HTTP gateway, scheduler,
+node agent, runtime bridge, and Python worker. It remains a prototype; the
+compatibility specification currently assesses it at L0.
 
 The repository is organized as a Cargo workspace and currently implements:
 
@@ -381,7 +391,7 @@ RPCs:
 
 ## Configuration
 
-The main configuration structs live in [crates/shared-utils/src/config.rs](/Users/offsec/Desktop/ZeroTGPU/crates/shared-utils/src/config.rs).
+The main configuration structs live in [crates/shared-utils/src/config.rs](crates/shared-utils/src/config.rs).
 
 Important defaults:
 
@@ -773,11 +783,11 @@ Not yet complete:
 
 The repository includes both code and design documentation:
 
-- [ARCHITECTURE_v4_FINAL.md](/Users/offsec/Desktop/ZeroTGPU/ARCHITECTURE_v4_FINAL.md)
-- [ALGORITHM.md](/Users/offsec/Desktop/ZeroTGPU/ALGORITHM.md)
-- [REDME.md](/Users/offsec/Desktop/ZeroTGPU/REDME.md) for an additional narrative overview
-- [docs/API.md](/Users/offsec/Desktop/ZeroTGPU/docs/API.md) for HTTP and gRPC details
-- [docs/DEPLOYMENT.md](/Users/offsec/Desktop/ZeroTGPU/docs/DEPLOYMENT.md) for startup order and deployment notes
+- [ARCHITECTURE_v4_FINAL.md](docs/ARCHITECTURE_v4_FINAL.md)
+- [ALGORITHM.md](docs/ALGORITHM.md)
+- [REDME.md](REDME.md) for an additional narrative overview
+- [docs/API.md](docs/API.md) for HTTP and gRPC details
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for startup order and deployment notes
 
 ## Summary
 

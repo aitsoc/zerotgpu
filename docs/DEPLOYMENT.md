@@ -36,6 +36,37 @@ Characteristics:
 - `node-agent` metrics: `127.0.0.1:9091`
 - `tikv`: `127.0.0.1:2379`
 
+## gRPC Transport Security
+
+Local development may use plaintext gRPC only when both the client endpoint and
+server bind address are loopback. Any non-loopback gRPC connection requires
+`ZEROTGPU_GRPC_MTLS_ENABLED=true`, a trusted CA file, and a client certificate
+and key. Scheduler and node-agent servers request and verify client certificates
+against that CA.
+
+For Kubernetes, mount a separate workload certificate Secret into each service.
+Each Secret must provide `ca.crt`, `tls.crt`, and `tls.key`; the static manifests
+expect `zerotgpu-gateway-grpc-tls`, `zerotgpu-scheduler-grpc-tls`, and
+`zerotgpu-node-agent-grpc-tls`. Server certificates must include the DNS SAN
+matching the corresponding `ZEROTGPU_GRPC_*_SERVER_NAME`. Set
+`ZEROTGPU_SCHEDULER_ENDPOINT` and `ZEROTGPU_EXECUTION_ENDPOINT` to `https://`
+URLs, and configure the gRPC listeners on routable addresses. Gateway and
+Scheduler also require the same `ZEROTGPU_DEVICE_API_SIGNING_SECRET` value for
+persisted Device API queue tickets.
+
+mTLS verifies certificates against the configured CA, client-side server name
+verification checks the expected DNS SAN, and Scheduler/Node Agent servers
+require an exact SHA-256 leaf-certificate allowlist in
+`ZEROTGPU_GRPC_ALLOWED_PEER_CERT_SHA256`. Scheduler's allowlist must include
+authorized Gateway, Node Agent, and Raft peer certificates; Node Agent's must
+include only authorized Gateway certificates. Update fingerprints during
+certificate rotation. Do not share private keys across workloads.
+
+This policy covers tonic gRPC endpoints only. D-Engine RPC and Chitchat UDP
+discovery are not protected by this mTLS configuration and must remain on a
+separately isolated control-plane network until those transports gain
+authentication and encryption.
+
 ## Startup Order
 
 ### In-Memory Mode
@@ -95,6 +126,22 @@ Shared scheduler values in tikv mode should include:
 - `tikv_prefix`
 - `node_lease_ttl_secs`
 - `election_lease_ttl_secs`
+
+## ZeroGPU Node Agent Requirements
+
+ZeroGPU Spaces require a Linux GPU node with cgroup v2, rootful Podman, current NVIDIA CDI
+specifications, and a Node Agent running as root with the host cgroup hierarchy and GPU
+device nodes available. The Node Agent image builds its cgroup-device eBPF program with
+Clang and starts fail-closed if it cannot attach the deny policy. Deploy the agent
+privileged with `/sys/fs/cgroup` mounted read-write; do not run this configuration on
+macOS or in an unprivileged/rootless container.
+
+The Node Agent places ZeroGPU Space containers under `/sys/fs/cgroup/zerotgpu`, injects
+their assigned CDI devices, and only enables GPU access for a validated grant cgroup.
+Stopping a Space drains and revokes its active grants before stopping its container.
+These runtime controls still require validation on the target Linux kernel, NVIDIA/MIG
+inventory, and Podman/CDI versions before the deployment can be considered production
+accepted.
 
 ## Health And Readiness Checks
 

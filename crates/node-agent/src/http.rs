@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::State, http::header::CONTENT_TYPE, response::IntoResponse, routing::get, Router,
+    Router, extract::State, http::header::CONTENT_TYPE, response::IntoResponse, routing::get,
 };
 use tokio::sync::Mutex;
 

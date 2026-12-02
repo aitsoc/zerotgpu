@@ -29,6 +29,8 @@ impl Reaper {
             .arg("-a")
             .arg("--filter")
             .arg("label=managed-by=zerotgpu")
+            .arg("--filter")
+            .arg("label=job-id")
             .arg("--format")
             .arg("{{.ID}} {{.Status}}")
             .output()

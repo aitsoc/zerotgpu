@@ -1,6 +1,6 @@
+use std::sync::Arc;
 /// Graceful shutdown coordinator.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal;
 use tokio::task::JoinHandle;

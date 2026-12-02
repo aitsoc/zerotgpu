@@ -329,11 +329,7 @@ fn normal_cdf(x: f64) -> f64 {
             + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
     let pdf = (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt();
     let cdf = 1.0 - pdf * poly;
-    if x >= 0.0 {
-        cdf
-    } else {
-        1.0 - cdf
-    }
+    if x >= 0.0 { cdf } else { 1.0 - cdf }
 }
 
 /// Γ(x) approximation (Lanczos, x > 0.5, error < 1e-7).

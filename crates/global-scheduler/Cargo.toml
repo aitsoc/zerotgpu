@@ -2,6 +2,7 @@
 name = "global-scheduler"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -11,19 +12,24 @@ async-trait.workspace = true
 dashmap.workspace = true
 chitchat.workspace = true
 d-engine.workspace = true
+d-engine-core.workspace = true
 futures.workspace = true
+hmac.workspace = true
 openraft.workspace = true
+openraft-legacy.workspace = true
 tikv-client.workspace = true
 gittins-engine = { path = "../gittins-engine" }
 proto-definitions = { path = "../proto-definitions" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 shared-utils = { path = "../shared-utils" }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 node-agent = { path = "../node-agent" }

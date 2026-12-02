@@ -16,7 +16,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from model_adapter import BaseModelAdapter, EchoModelAdapter
+from model_adapter import BaseModelAdapter
 
 
 class PythonWorker:
@@ -175,7 +175,10 @@ class PythonWorker:
         """Load a pluggable model adapter from the environment."""
         adapter_spec = os.environ.get("ZEROTGPU_MODEL_ADAPTER", "").strip()
         if not adapter_spec:
-            return EchoModelAdapter()
+            raise RuntimeError(
+                "ZEROTGPU_MODEL_ADAPTER must be configured; refusing to run "
+                "the worker with a synthetic adapter"
+            )
 
         module_name, _, attribute = adapter_spec.partition(":")
         if not module_name or not attribute:

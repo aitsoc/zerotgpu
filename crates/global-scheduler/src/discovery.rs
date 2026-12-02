@@ -16,10 +16,14 @@ impl ChitchatDiscovery {
             chitchat_id: chitchat_id(node_id, gossip_addr),
             listen_addr: gossip_addr,
             seed_nodes: seeds,
+            extra_cluster_ids: Default::default(),
             failure_detector_config: FailureDetectorConfig::default(),
             cluster_id: "default-cluster".to_string(),
             gossip_interval: std::time::Duration::from_millis(500),
-            marked_for_deletion_grace_period: 10000,
+            marked_for_deletion_grace_period: std::time::Duration::from_millis(10000),
+            catchup_callback: None,
+            extra_liveness_predicate: None,
+            protocol_version: chitchat::ProtocolVersion::V0,
         };
 
         let transport = chitchat::transport::UdpTransport;
@@ -51,7 +55,7 @@ fn chitchat_id(
     gossip_advertise_addr: std::net::SocketAddr,
 ) -> chitchat::ChitchatId {
     chitchat::ChitchatId {
-        node_id,
+        node_id: node_id.into(),
         generation_id: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

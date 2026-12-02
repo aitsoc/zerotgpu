@@ -2,6 +2,14 @@
 
 This document describes the public HTTP and internal gRPC surfaces currently implemented in the ZeroTGPU workspace.
 
+These are ZeroTGPU prototype APIs, not the Hugging Face ZeroGPU Device API or
+the public Space lifecycle API. The required ZeroGPU routes and target
+contracts are specified in
+[HF_ZEROGPU_COMPAT_SPEC.md](HF_ZEROGPU_COMPAT_SPEC.md); the current implementation
+remains L0 and must not be advertised as HF ZeroGPU-compatible. In the target
+platform, Plombir owns public Hub authentication/authorization and ZeroTGPU
+provides a private runtime control API plus the Space-sidecar Device API.
+
 ## HTTP API
 
 The HTTP ingress is provided by `api-gateway` and, by default, listens on `127.0.0.1:8080`.

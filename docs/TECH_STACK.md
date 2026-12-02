@@ -113,90 +113,61 @@ impl NvmlHandle {
 
 ---
 
-### B.2 MIG Enumeration: nvml-wrapper + nvidia-smi Hybrid Strategy
+### B.2 GPU Inventory: NVML + Read-Only nvidia-smi
 
-**Problem Background:**
+The node agent uses NVML to enumerate physical GPUs and sample hardware
+telemetry. Since `nvml-wrapper` 0.10 does not expose the complete MIG UUID
+inventory API used by this implementation, it queries MIG mode per physical
+GPU with `nvidia-smi` and parses `nvidia-smi -L` for the driver-reported MIG
+profile, parent GPU index, MIG device index, and UUID. When MIG is disabled,
+NVML may advertise an allow-listed RTX PRO 6000 Blackwell Server Edition as an
+exclusive full-GPU resource if its reported memory is at least 90,000 MB. The
+full GPU is reported with its NVIDIA GPU UUID and CDI device
+(`nvidia.com/gpu=<physical-index>`); a MIG-enabled parent is never also
+advertised as a full GPU.
 
-nvml-wrapper 0.10 has incomplete API coverage for MIG (Multi-Instance GPU):
-- `nvmlDeviceGetMigMode` ✓ Wrapped
-- `nvmlDeviceGetGpuInstanceById` ✓ Wrapped
-- `nvmlDeviceGetComputeInstanceId` ✗ Not wrapped (version 0.10)
-- MIG UUID enumeration (`MIG-GPU-0/0/0` format) ✗ Not wrapped
+Enumeration errors are surfaced; command failures are not treated as "MIG
+disabled." Parsing is read-only. The Node Agent does not enable MIG, create or
+destroy instances, or reset GPUs. The NVIDIA GPU Operator provisions the node's
+declared MIG configuration. At startup, the worker pool is created only from
+real discovered UUIDs; it classifies profiles by their reported memory
+capacity only for the allow-listed RTX PRO 6000 Blackwell Server Edition and
+the exact 48GB/96GB MIG profiles; the whole-card resource is classified as
+`xlarge`. Other models/profiles fail closed. MIG container access uses the
+per-instance NVIDIA CDI name
+(`nvidia.com/gpu=<physical-index>:<mig-device-index>`); whole-card access uses
+the physical CDI name (`nvidia.com/gpu=<physical-index>`). Both are passed
+through Podman's `--device`, and the process receives the discovered GPU or MIG
+UUID as `CUDA_VISIBLE_DEVICES`. It does not rely on `NVIDIA_VISIBLE_DEVICES` as
+a substitute for device injection. The host CDI spec must be regenerated after
+MIG layout changes; NVIDIA documents that its automatic refresh does not
+detect MIG reconfiguration.
 
-**Hybrid Strategy Design:**
+NVML remains the sampling path for GPU utilization and memory telemetry;
+`nvidia-smi -L` is used for inventory discovery, not periodic high-frequency
+sampling. A MIG profile change is an out-of-band maintenance operation: fence
+the physical GPU, stop new leases, drain all instances, apply the
+GPU-Operator-managed layout, then rediscover all UUIDs before resuming.
 
-```text
-MIG Enumeration Flow:
-
-  Step 1: nvml-wrapper queries whether MIG mode is enabled
-          device.is_mig_mode_enabled() → bool
-
-  Step 2: nvml-wrapper enumerates GPU Instances
-          device.gpu_instances(&profile)? → Vec<GpuInstance>
-
-  Step 3: nvidia-smi supplements MIG UUID (not wrapped by nvml-wrapper)
-          nvidia-smi -L output parsing:
-          "GPU 0: NVIDIA H200 (UUID: GPU-xxx)
-            MIG 3g.71gb Device 0: (UUID: MIG-xxx)"
-
-  Step 4: Merge both data sources, build MigSlot list
-```
-
-**nvidia-smi Parsing Implementation:**
-
-```rust
-// runtime-bridge/src/nvml.rs
-
-pub fn enumerate_mig_slices() -> anyhow::Result<Vec<MigSlot>> {
-    // Step 1: nvml-wrapper queries MIG mode
-    let nvml = Nvml::init()?;
-    let device = nvml.device_by_index(0)?;
-    if !device.is_mig_mode_enabled()?.0 {
-        return Ok(vec![]);   // MIG not enabled, return empty
-    }
-
-    // Step 2: nvidia-smi parses UUID (the part nvml-wrapper doesn't cover)
-    let output = std::process::Command::new("nvidia-smi")
-        .args(["-L"])
-        .output()?;
-    let text = String::from_utf8(output.stdout)?;
-    parse_mig_uuids(&text)
-}
-
-fn parse_mig_uuids(nvidia_smi_output: &str) -> anyhow::Result<Vec<MigSlot>> {
-    // Parse format:
-    // "  MIG 3g.71gb     Device  0: (UUID: MIG-GPU-00000000-0000-0000-0000-000000000000/0/0)"
-    let re = regex::Regex::new(
-        r"MIG\s+([\w.]+)\s+Device\s+(\d+).*UUID:\s+(MIG-[^\)]+)"
-    )?;
-    let mut slots = Vec::new();
-    for cap in re.captures_iter(nvidia_smi_output) {
-        slots.push(MigSlot {
-            profile: cap[1].to_string(),   // "3g.71gb" or "7g.141gb"
-            index: cap[2].parse()?,
-            uuid: cap[3].trim().to_string(),
-        });
-    }
-    Ok(slots)
-}
-```
-
-**Why not use nvidia-smi for everything:**
-
-nvidia-smi is a process call, ~50ms each time, not suitable for high-frequency sampling (heartbeat every 5s,
-but MIG utilization needs ~1s sampling). nvml-wrapper's `device.utilization_rates()`
-is a direct NVML call, ~10μs, suitable for high frequency.
-
-**Division of Labor Summary:**
-
-| Operation | Tool | Frequency | Latency |
-|------|------|------|------|
-| GPU utilization sampling | nvml-wrapper | 1s | ~10μs |
-| Memory usage sampling | nvml-wrapper | 1s | ~10μs |
-| MIG mode query | nvml-wrapper | At startup | ~1ms |
-| MIG UUID enumeration | nvidia-smi parsing | At startup/reconfiguration | ~50ms |
-| MIG slice utilization | nvml-wrapper | 1s | ~10μs |
-| GPU Reset trigger | nvidia-smi command | During reconfiguration (rare) | ~30s |
+Each node heartbeat also advertises its discovered GPU or MIG UUID, profile,
+logical size, and opaque `slot/<worker-id>` slice identifier. The scheduler reserves one
+reported device at a time: the in-memory backend serializes reservations within
+one process, while the TiKV backend uses per-UUID atomic compare-and-swap keys
+to coordinate scheduler instances. The exact stable slice identifier is sent
+to the Node Agent, which must acquire that same local slot; it does not
+substitute another device of the same size. Completed/failed jobs release the
+matching owner lease. The TiKV lease is intentionally fail-closed and has no
+expiry or crash-reconciliation yet, so interrupted jobs can strand capacity.
+An ambiguous node RPC outcome also retains its reservation rather than risking
+a second tenant being assigned a device that may still be in use. The hardware
+UUID remains internal to scheduler state and is not included in the public
+slice identifier.
+Nodes that have not upgraded to UUID-bearing heartbeats are not schedulable.
+The scheduling queues remain process-local and are not rebuilt from TiKV after
+leader failover; durable queue recovery and lease reconciliation are required
+before claiming scheduler HA or large-cluster production readiness.
+This is a concurrency-safety increment, not a claim of production-scale
+ZeroGPU parity or full scheduler HA.
 
 ---
 
@@ -432,6 +403,16 @@ Workers need timeout protection when executing tasks:
 - Task not completed after `timeout_secs` → forced termination
 - Release MIG slice after timeout, avoid resource leaks
 - Notify Scheduler of task failure after timeout
+
+**Implementation status (2026-12-01):** `node-agent/src/service.rs` applies a
+monotonic deadline to UDS execution and container exit. On expiry it requests
+`podman stop` and only returns the local slot to the pool after container
+termination is confirmed; otherwise the slot stays fail-closed. Completion is
+reported only after worker acceptance and a successful container exit, with
+measured elapsed seconds. The pseudocode below is a design sketch, not the
+running implementation; its unconditional timeout release must not be copied.
+The multi-stage checkpoint/preemption sequence below is not yet wired into this
+execution path, and the global TiKV lease still lacks TTL/crash reconciliation.
 
 ### F.2 Why Use tokio::spawn + sleep
 

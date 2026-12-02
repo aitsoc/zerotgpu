@@ -34,7 +34,7 @@ class BaseModelAdapter:
 
 
 class EchoModelAdapter(BaseModelAdapter):
-    """Default adapter used in tests and local development."""
+    """Synthetic adapter for explicitly configured tests and local development."""
 
     def restore(self, restore_plan: Dict[str, Any]) -> Dict[str, Any]:
         context = super().restore(restore_plan)

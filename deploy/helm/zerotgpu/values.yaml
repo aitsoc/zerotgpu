@@ -19,6 +19,19 @@ gateway:
     type: LoadBalancer
     port: 8080
     annotations: {}
+  deviceApi:
+    baseUrl: ""
+    maxDurationSeconds: 120
+    signingSecret:
+      existingSecret: ""
+      key: device-api-signing-secret
+  grpcTls:
+    existingSecret: zerotgpu-gateway-grpc-tls
+    caKey: ca.crt
+    certificateKey: tls.crt
+    privateKeyKey: tls.key
+    schedulerServerName: zerotgpu-scheduler
+    nodeAgentServerName: zerotgpu-node-agent
   resources:
     limits:
       cpu: 2000m
@@ -91,7 +104,6 @@ nodeAgent:
     type: ClusterIP
     port: 50052
   config:
-    workerPoolSize: 6
     heartbeatIntervalSecs: 10
     aotCacheRoot: /var/lib/zerotgpu/aot-cache
     aotCacheMaxBytes: 536870912000  # 500GB
@@ -99,13 +111,12 @@ nodeAgent:
     limits:
       cpu: 8000m
       memory: 16Gi
-      nvidia.com/gpu: 1
     requests:
       cpu: 2000m
       memory: 4Gi
-      nvidia.com/gpu: 1
   nodeSelector:
-    nvidia.com/gpu.present: "true"
+    nvidia.com/gpu: "true"
+    nvidia.com/mig.config.state: "success"
   tolerations:
     - key: nvidia.com/gpu
       operator: Exists

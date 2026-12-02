@@ -37,6 +37,15 @@ message NodeHeartbeat {
   uint32 avg_gpu_temp = 10;
   uint32 avg_gpu_power = 11;
   bool is_healthy = 12;
+  repeated MigDevice mig_devices = 13;
+  double heartbeat_at_secs = 14;
+}
+
+message MigDevice {
+  string slice_id = 1;
+  string device_uuid = 2;
+  string gpu_size = 3;
+  string profile = 4;
 }
 
 message SubmitTaskResponse {
@@ -62,6 +71,201 @@ message ExecuteTaskResponse {
   string slice_id = 3;
 }
 
+message StartSpaceRequest {
+  string space_id = 1;
+  uint64 revision = 2;
+  string image_ref = 3;
+  map<string, string> env_vars = 4;
+  uint64 epoch = 5;
+  string device_api_url = 6;
+  bool zero_gpu_enabled = 7;
+  uint32 app_port = 8;
+}
+
+message StartSpaceResponse {
+  bool accepted = 1;
+  string container_id = 2;
+  string container_name = 3;
+}
+
+message StopSpaceRequest {
+  string space_id = 1;
+  uint64 revision = 2;
+  uint64 epoch = 3;
+}
+
+message StopSpaceResponse {
+  bool stopped = 1;
+}
+
+message GetSpacePlacementRequest {
+  string space_id = 1;
+}
+
+message ClaimSpacePlacementRequest {
+  string space_id = 1;
+  uint64 revision = 2;
+  string preferred_node_id = 3;
+}
+
+message TransitionSpacePlacementRequest {
+  string space_id = 1;
+  uint64 revision = 2;
+  uint64 epoch = 3;
+  string node_id = 4;
+  string expected_state = 5;
+  string next_state = 6;
+}
+
+message SpacePlacementResponse {
+  bool found = 1;
+  string space_id = 2;
+  uint64 revision = 3;
+  uint64 epoch = 4;
+  string node_id = 5;
+  string execution_endpoint = 6;
+  string state = 7;
+  double created_at_secs = 8;
+  double updated_at_secs = 9;
+}
+
+message ScheduleDeviceGrantRequest {
+  string space_id = 1;
+  uint64 space_revision = 2;
+  string quota_scope_id = 3;
+  string principal_id = 4;
+  string tier = 5;
+  string cgroup_path = 6;
+  string gpu_size = 7;
+  uint32 requested_secs = 8;
+  uint64 allow_ttl_secs = 9;
+  string queue_ticket_id = 10;
+}
+
+message ScheduleDeviceGrantResponse {
+  string allow_token = 1;
+  string grant_id = 2;
+  string space_id = 3;
+  uint64 space_revision = 4;
+  uint64 space_epoch = 5;
+  string node_id = 6;
+  string slice_id = 7;
+  string device_uuid = 8;
+  uint32 nvidia_index = 9;
+  string gpu_size = 10;
+  bool idle = 11;
+  uint32 requested_secs = 12;
+  uint32 reserved_quota_secs = 13;
+  double granted_at_secs = 14;
+  double expires_at_secs = 15;
+}
+
+message EnqueueDeviceScheduleTicketRequest {
+  string ticket_id = 1;
+  ScheduleDeviceGrantRequest request = 2;
+  uint64 ttl_secs = 3;
+}
+
+message DeviceScheduleTicketResponse {
+  bool found = 1;
+  string ticket_id = 2;
+  uint64 sequence = 3;
+  string status = 4;
+  double queued_at_secs = 5;
+  double expires_at_secs = 6;
+  string failure = 7;
+  ScheduleDeviceGrantResponse grant = 8;
+  uint64 queue_position = 9;
+}
+
+message GetDeviceScheduleTicketRequest {
+  string ticket_id = 1;
+}
+
+message GetDeviceGrantRequest {
+  string quota_scope_id = 1;
+  string token_hash = 2;
+}
+
+message DeviceGrantResponse {
+  bool found = 1;
+  string grant_id = 2;
+  string space_id = 3;
+  uint64 space_revision = 4;
+  uint64 space_epoch = 5;
+  string node_id = 6;
+  string device_uuid = 7;
+  string state = 8;
+  bool allow_required = 9;
+  uint32 pid = 10;
+  double expires_at_secs = 11;
+  double billing_started_at_secs = 12;
+}
+
+message ReleaseDeviceGrantRequest {
+  string quota_scope_id = 1;
+  string token_hash = 2;
+  string grant_id = 3;
+  string space_id = 4;
+  uint64 space_revision = 5;
+  uint64 space_epoch = 6;
+  bool fail = 7;
+}
+
+message ReleaseDeviceGrantResponse {
+  bool found = 1;
+  bool was_used = 2;
+  bool already_released = 3;
+}
+
+message AllowDeviceGrantRequest {
+  string quota_scope_id = 1;
+  string token_hash = 2;
+  string grant_id = 3;
+  string space_id = 4;
+  uint64 space_revision = 5;
+  uint64 space_epoch = 6;
+  uint32 pid = 7;
+  string node_id = 8;
+}
+
+message AllowDeviceGrantResponse {
+  bool found = 1;
+  bool allowed = 2;
+  bool already_allowed = 3;
+}
+
+message RevokeDeviceGrantRequest {
+  string quota_scope_id = 1;
+  string token_hash = 2;
+  string grant_id = 3;
+  string space_id = 4;
+  uint64 space_revision = 5;
+  uint64 space_epoch = 6;
+  string node_id = 7;
+}
+
+message RevokeDeviceGrantResponse {
+  bool found = 1;
+  bool revoked = 2;
+  bool already_revoked = 3;
+}
+
+message ListDeviceGrantsRequest {
+  string space_id = 1;
+  string node_id = 2;
+}
+
+message PersistedDeviceGrant {
+  string quota_scope_id = 1;
+  string token_hash = 2;
+  DeviceGrantResponse grant = 3;
+}
+
+message ListDeviceGrantsResponse {
+  repeated PersistedDeviceGrant grants = 1;
+}
+
 message CompleteTaskRequest {
   string job_id = 1;
   double actual_secs = 2;
@@ -72,6 +276,7 @@ message UpdateTaskStatusRequest {
   string status = 2;
   string node_id = 3;
   string slice_id = 4;
+  optional double actual_secs = 5;
 }
 
 message GetTaskStatusRequest {
@@ -165,10 +370,25 @@ service SchedulerControl {
   rpc GetTaskEvents(GetTaskStatusRequest) returns (TaskEventsResponse);
   rpc StreamTaskEvents(GetTaskStatusRequest) returns (stream TaskEvent);
   rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatusResponse);
+  rpc GetSpacePlacement(GetSpacePlacementRequest) returns (SpacePlacementResponse);
+  rpc ClaimSpacePlacement(ClaimSpacePlacementRequest) returns (SpacePlacementResponse);
+  rpc TransitionSpacePlacement(TransitionSpacePlacementRequest) returns (SpacePlacementResponse);
+  rpc ScheduleDeviceGrant(ScheduleDeviceGrantRequest) returns (ScheduleDeviceGrantResponse);
+  rpc EnqueueDeviceScheduleTicket(EnqueueDeviceScheduleTicketRequest) returns (DeviceScheduleTicketResponse);
+  rpc GetDeviceScheduleTicket(GetDeviceScheduleTicketRequest) returns (DeviceScheduleTicketResponse);
+  rpc GetDeviceGrant(GetDeviceGrantRequest) returns (DeviceGrantResponse);
+  rpc ReleaseDeviceGrant(ReleaseDeviceGrantRequest) returns (ReleaseDeviceGrantResponse);
+  rpc AllowDeviceGrant(AllowDeviceGrantRequest) returns (AllowDeviceGrantResponse);
+  rpc RevokeDeviceGrant(RevokeDeviceGrantRequest) returns (RevokeDeviceGrantResponse);
+  rpc ListDeviceGrants(ListDeviceGrantsRequest) returns (ListDeviceGrantsResponse);
 }
 
 service NodeExecution {
   rpc ExecuteTask(ExecuteTaskRequest) returns (ExecuteTaskResponse);
+  rpc StartSpace(StartSpaceRequest) returns (StartSpaceResponse);
+  rpc StopSpace(StopSpaceRequest) returns (StopSpaceResponse);
+  rpc AuthorizeDeviceGrant(AllowDeviceGrantRequest) returns (AllowDeviceGrantResponse);
+  rpc RevokeDeviceGrant(RevokeDeviceGrantRequest) returns (RevokeDeviceGrantResponse);
 }
 
 message RaftRequest {

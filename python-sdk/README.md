@@ -1,10 +1,15 @@
 # ZeroTGPU Python SDK
 
-Python SDK for ZeroTGPU - A distributed GPU scheduling platform compatible with HuggingFace Spaces.
+Experimental Python SDK for the ZeroTGPU scheduling prototype.
+
+> Prototype only: this SDK is not a drop-in replacement for the official `spaces`
+> package. Production Space workloads must use the official package and its
+> documented client contract. `large`/`xlarge` are logical request sizes; the
+> actual hardware profile must be discovered and validated on the target GPU.
 
 ## Features
 
-- 🚀 **@spaces.GPU Decorator**: Drop-in replacement for HuggingFace Spaces GPU decorator
+- 🚀 **@spaces.GPU Decorator**: Prototype interface inspired by the Hugging Face Spaces GPU decorator
 - 🎨 **Gradio Integration**: Seamless integration with Gradio applications
 - 🔧 **PyTorch Auto-Migration**: Automatic model migration to GPU workers
 - 📊 **Real-time Monitoring**: Task status, events, and cluster metrics
@@ -99,8 +104,8 @@ for event in client.stream_task_events(job_id):
 
 ### GPU Sizes
 
-- `large`: 3g.71gb MIG slice (suitable for small models, text processing)
-- `xlarge`: 7g.141gb MIG slice (suitable for large models, image generation)
+- `large`: logical GPU request size; strict RTX PRO 6000 support requires a driver-reported 48GB MIG profile
+- `xlarge`: logical GPU request size; strict RTX PRO 6000 support requires a driver-reported 96GB MIG profile
 
 ### User Tiers
 

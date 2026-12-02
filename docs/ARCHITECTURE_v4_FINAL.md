@@ -5,6 +5,11 @@
 # Complete theoretical foundation, clear engineering path, no unresolved structural defects.
 # ─────────────────────────────────────────────────────────────────────────────
 
+> **Historical proposal, not the current hardware contract.** Its H200 profile
+> names and adaptive in-process MIG reconfiguration examples are superseded.
+> Follow [HF_ZEROGPU_COMPAT_SPEC.md](HF_ZEROGPU_COMPAT_SPEC.md) for current
+> hardware support, real MIG inventory, and safe GPU Operator-managed layouts.
+
 ---
 
 ## Part 0: Clarify the Evolutionary Defects of Historical Versions

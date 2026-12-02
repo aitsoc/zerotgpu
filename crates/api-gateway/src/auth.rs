@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use gittins_engine::UserTier;
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::Deserialize;
 use tracing::instrument;
 
@@ -31,7 +31,10 @@ impl GatewayAuth {
         let decoding_key = std::env::var("ZEROTGPU_JWT_SECRET")
             .ok()
             .filter(|value| !value.is_empty())
-            .map(|secret| DecodingKey::from_secret(secret.as_bytes()));
+            .map(|secret| {
+                DecodingKey::from_secret(secret.as_bytes())
+                    .expect("configured JWT secret must not be empty")
+            });
         Self {
             validation,
             decoding_key,
@@ -97,7 +100,7 @@ pub fn tier_from_bearer(token: Option<&str>) -> Result<UserTier, AuthError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{encode, EncodingKey, Header};
+    use jsonwebtoken::{EncodingKey, Header, encode};
 
     #[test]
     fn invalid_legacy_token_is_rejected() {
@@ -119,7 +122,7 @@ mod tests {
     fn jwt_claims_are_validated() {
         let auth = GatewayAuth {
             validation: Validation::new(Algorithm::HS256),
-            decoding_key: Some(DecodingKey::from_secret(b"test-secret")),
+            decoding_key: Some(DecodingKey::from_secret(b"test-secret").unwrap()),
         };
         let token = encode(
             &Header::default(),
@@ -127,7 +130,7 @@ mod tests {
                 "tier": "pro",
                 "exp": 4_102_444_800u64
             }),
-            &EncodingKey::from_secret(b"test-secret"),
+            &EncodingKey::from_secret(b"test-secret").unwrap(),
         )
         .unwrap();
 

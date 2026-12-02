@@ -223,11 +223,7 @@ pub fn adapt_score(job: &JobMeta, inputs: &ScoreInputs<'_>) -> f64 {
     let f = TensorScore::fairness(job.tier.base_weight(), inputs.quota, inputs.vft_norm);
     let u = TensorScore::urgency(job.slo_remaining(inputs.now), inputs.load);
     let s = TensorScore::score(e, f, u);
-    if s.is_finite() && s >= 0.0 {
-        s
-    } else {
-        1e-16
-    }
+    if s.is_finite() && s >= 0.0 { s } else { 1e-16 }
 }
 
 pub struct EngineState {

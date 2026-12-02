@@ -1,5 +1,6 @@
 mod auth;
 mod backpressure;
+mod device_identity;
 mod routes;
 mod rpc_wrapper;
 mod scheduler_client_pool;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use axum::Router;
 use scheduler_client_pool::SchedulerClientPool;
 use shared_utils::{
-    config::{load_config_or_default, GatewayConfig, StateBackend},
+    config::{GatewayConfig, StateBackend, load_config_or_default},
     graceful_shutdown::GracefulShutdown,
     tracing_support,
 };
@@ -20,10 +21,17 @@ use tokio::sync::RwLock;
 #[tokio::main]
 async fn main() {
     tracing_support::init("api-gateway");
-    let gateway: GatewayConfig = load_config_or_default(
-        std::env::var("ZEROTGPU_GATEWAY_CONFIG").ok().as_deref(),
-    )
-    .expect("load gateway config");
+    let gateway: GatewayConfig =
+        load_config_or_default(std::env::var("ZEROTGPU_GATEWAY_CONFIG").ok().as_deref())
+            .expect("load gateway config");
+    gateway
+        .grpc_tls
+        .validate_client_config()
+        .expect("validate gateway gRPC mTLS identity");
+    assert!(
+        gateway.device_api_max_duration_secs > 0,
+        "device_api_max_duration_secs must be positive"
+    );
     let shutdown = GracefulShutdown::new(30);
     let signal_task = shutdown.install_signal_task();
     let space_store: Arc<dyn SpaceStore> = match gateway.state_backend {
@@ -45,8 +53,9 @@ async fn main() {
         .map(|(space_id, record)| (space_id, record.into()))
         .collect();
     let app: Router = routes::app(routes::AppState {
-        scheduler_client_pool: Arc::new(SchedulerClientPool::new(
+        scheduler_client_pool: Arc::new(SchedulerClientPool::with_tls_config(
             gateway.scheduler_endpoint.clone(),
+            gateway.grpc_tls.clone(),
         )),
         gateway_config: gateway.clone(),
         spaces: Arc::new(RwLock::new(spaces)),

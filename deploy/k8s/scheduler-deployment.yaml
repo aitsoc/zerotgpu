@@ -18,6 +18,10 @@ spec:
         app: zerotgpu
         component: scheduler
     spec:
+      volumes:
+        - name: grpc-tls
+          secret:
+            secretName: zerotgpu-scheduler-grpc-tls
       containers:
       - name: scheduler
         image: zerotgpu/global-scheduler:latest
@@ -37,8 +41,36 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.name
+        - name: ZEROTGPU_SCHEDULER_GRPC_BIND_ADDR
+          value: "0.0.0.0:50051"
+        - name: ZEROTGPU_GRPC_MTLS_ENABLED
+          value: "true"
+        - name: ZEROTGPU_GRPC_CA_CERT_PATH
+          value: /var/run/zerotgpu/grpc-tls/ca.crt
+        - name: ZEROTGPU_GRPC_IDENTITY_CERT_PATH
+          value: /var/run/zerotgpu/grpc-tls/tls.crt
+        - name: ZEROTGPU_GRPC_IDENTITY_KEY_PATH
+          value: /var/run/zerotgpu/grpc-tls/tls.key
+        - name: ZEROTGPU_GRPC_ALLOWED_PEER_CERT_SHA256
+          valueFrom:
+            secretKeyRef:
+              name: zerotgpu-scheduler-grpc-tls
+              key: allowed-peer-cert-sha256
+        - name: ZEROTGPU_GRPC_SCHEDULER_SERVER_NAME
+          value: zerotgpu-scheduler
+        - name: ZEROTGPU_GRPC_NODE_AGENT_SERVER_NAME
+          value: zerotgpu-node-agent
+        - name: ZEROTGPU_DEVICE_API_SIGNING_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: zerotgpu-device-api
+              key: signing-secret
         - name: RUST_LOG
           value: "info"
+        volumeMounts:
+          - name: grpc-tls
+            mountPath: /var/run/zerotgpu/grpc-tls
+            readOnly: true
         resources:
           requests:
             cpu: "1000m"

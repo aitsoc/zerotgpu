@@ -20,6 +20,7 @@ spec:
       # Only schedule on GPU nodes
       nodeSelector:
         nvidia.com/gpu: "true"
+        nvidia.com/mig.config.state: "success"
       
       # Tolerate GPU taints
       tolerations:
@@ -29,12 +30,43 @@ spec:
       
       hostNetwork: true
       hostPID: true
+      volumes:
+      - name: grpc-tls
+        secret:
+          secretName: zerotgpu-node-agent-grpc-tls
+      - name: checkpoint-storage
+        hostPath:
+          path: /var/lib/zerotgpu/checkpoints
+          type: DirectoryOrCreate
+      - name: aot-cache
+        hostPath:
+          path: /var/lib/zerotgpu/aot-cache
+          type: DirectoryOrCreate
+      - name: dev
+        hostPath:
+          path: /dev
+      - name: cdi
+        hostPath:
+          path: /var/run/cdi
+          type: Directory
+      - name: etc-cdi
+        hostPath:
+          path: /etc/cdi
+          type: DirectoryOrCreate
+      - name: cgroup
+        hostPath:
+          path: /sys/fs/cgroup
+          type: Directory
+      - name: containers
+        hostPath:
+          path: /var/lib/zerotgpu/containers
+          type: DirectoryOrCreate
       
       containers:
       - name: node-agent
         image: zerotgpu/node-agent:latest
         securityContext:
-          privileged: true  # Required for GPU access
+          privileged: true  # Required for rootful Podman and cgroup v2 device BPF
         
         ports:
         - name: grpc
@@ -50,25 +82,37 @@ spec:
             fieldRef:
               fieldPath: spec.nodeName
         - name: ZEROTGPU_SCHEDULER_ENDPOINT
-          value: "http://zerotgpu-scheduler:50051"
+          value: "https://zerotgpu-scheduler:50051"
         - name: ZEROTGPU_EXECUTION_ENDPOINT
-          value: "http://$(ZEROTGPU_NODE_ID):50052"
+          value: "https://$(ZEROTGPU_NODE_ID):50052"
+        - name: ZEROTGPU_NODE_AGENT_GRPC_BIND_ADDR
+          value: "0.0.0.0:50052"
+        - name: ZEROTGPU_GRPC_MTLS_ENABLED
+          value: "true"
+        - name: ZEROTGPU_GRPC_CA_CERT_PATH
+          value: /var/run/zerotgpu/grpc-tls/ca.crt
+        - name: ZEROTGPU_GRPC_IDENTITY_CERT_PATH
+          value: /var/run/zerotgpu/grpc-tls/tls.crt
+        - name: ZEROTGPU_GRPC_IDENTITY_KEY_PATH
+          value: /var/run/zerotgpu/grpc-tls/tls.key
+        - name: ZEROTGPU_GRPC_ALLOWED_PEER_CERT_SHA256
+          valueFrom:
+            secretKeyRef:
+              name: zerotgpu-node-agent-grpc-tls
+              key: allowed-peer-cert-sha256
+        - name: ZEROTGPU_GRPC_SCHEDULER_SERVER_NAME
+          value: zerotgpu-scheduler
+        - name: ZEROTGPU_GRPC_NODE_AGENT_SERVER_NAME
+          value: zerotgpu-node-agent
         - name: RUST_LOG
           value: "info"
-        - name: NVIDIA_VISIBLE_DEVICES
-          value: "all"
-        - name: NVIDIA_DRIVER_CAPABILITIES
-          value: "compute,utility"
-        
         resources:
           requests:
             cpu: "2000m"
             memory: "4Gi"
-            nvidia.com/gpu: "1"
           limits:
             cpu: "8000m"
             memory: "16Gi"
-            nvidia.com/gpu: "1"
         
         volumeMounts:
         - name: checkpoint-storage
@@ -77,6 +121,20 @@ spec:
           mountPath: /tmp/zerotgpu/aot-cache
         - name: dev
           mountPath: /dev
+        - name: cdi
+          mountPath: /var/run/cdi
+          readOnly: true
+        - name: etc-cdi
+          mountPath: /etc/cdi
+          readOnly: true
+        - name: cgroup
+          mountPath: /sys/fs/cgroup
+          mountPropagation: Bidirectional
+        - name: containers
+          mountPath: /var/lib/containers
+        - name: grpc-tls
+          mountPath: /var/run/zerotgpu/grpc-tls
+          readOnly: true
         
         livenessProbe:
           httpGet:
@@ -91,16 +149,3 @@ spec:
             port: 9091
           initialDelaySeconds: 10
           periodSeconds: 10
-      
-      volumes:
-      - name: checkpoint-storage
-        hostPath:
-          path: /var/lib/zerotgpu/checkpoints
-          type: DirectoryOrCreate
-      - name: aot-cache
-        hostPath:
-          path: /var/lib/zerotgpu/aot-cache
-          type: DirectoryOrCreate
-      - name: dev
-        hostPath:
-          path: /dev

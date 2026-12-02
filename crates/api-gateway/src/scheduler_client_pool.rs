@@ -1,6 +1,7 @@
-use anyhow::{anyhow, Result};
-use proto_definitions::scheduler::scheduler_control_client::SchedulerControlClient;
+use anyhow::{Result, anyhow};
 use proto_definitions::scheduler::GetClusterStatusRequest;
+use proto_definitions::scheduler::scheduler_control_client::SchedulerControlClient;
+use shared_utils::config::GrpcTlsConfig;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -11,6 +12,7 @@ use tracing::{debug, error, info, warn};
 pub struct SchedulerClientPool {
     client: Arc<Mutex<Option<SchedulerControlClient<Channel>>>>,
     endpoint: String,
+    grpc_tls: GrpcTlsConfig,
     health_check_interval: Duration,
     last_health_check: Arc<Mutex<Instant>>,
     max_connection_age: Duration,
@@ -19,9 +21,14 @@ pub struct SchedulerClientPool {
 
 impl SchedulerClientPool {
     pub fn new(endpoint: String) -> Self {
+        Self::with_tls_config(endpoint, GrpcTlsConfig::default())
+    }
+
+    pub fn with_tls_config(endpoint: String, grpc_tls: GrpcTlsConfig) -> Self {
         Self {
             client: Arc::new(Mutex::new(None)),
             endpoint,
+            grpc_tls,
             health_check_interval: Duration::from_secs(30),
             last_health_check: Arc::new(Mutex::new(Instant::now())),
             max_connection_age: Duration::from_secs(300), // Force a reconnect after five minutes.
@@ -41,7 +48,7 @@ impl SchedulerClientPool {
         // 2. Reuse the existing connection when possible.
         {
             let mut client = self.client.lock().await;
-            if let Some(ref c) = &*client {
+            if let Some(c) = &*client {
                 // A cached connection exists, so run a periodic health probe when required.
                 if self.should_health_check().await {
                     debug!("Performing health check on existing connection");
@@ -49,7 +56,7 @@ impl SchedulerClientPool {
                         Ok(_) => {
                             // The health probe succeeded, so refresh the last-check timestamp.
                             *self.last_health_check.lock().await = Instant::now();
-                            if let Some(ref c) = &*client {
+                            if let Some(c) = &*client {
                                 return Ok(c.clone());
                             }
                         }
@@ -60,7 +67,7 @@ impl SchedulerClientPool {
                     }
                 } else {
                     // No health probe is needed, so return the cached connection.
-                    if let Some(ref c) = &*client {
+                    if let Some(c) = &*client {
                         return Ok(c.clone());
                     }
                 }
@@ -71,9 +78,10 @@ impl SchedulerClientPool {
         info!("Establishing new gRPC connection to {}", self.endpoint);
         match tokio::time::timeout(
             Duration::from_secs(5),
-            Channel::from_shared(self.endpoint.clone())?
-                .timeout(Duration::from_secs(5))
-                .connect(),
+            self.grpc_tls.connect_with_server_name(
+                &self.endpoint,
+                self.grpc_tls.scheduler_server_name.as_deref(),
+            ),
         )
         .await
         {
@@ -110,7 +118,9 @@ impl SchedulerClientPool {
     async fn health_check_internal(&self, client: &SchedulerControlClient<Channel>) -> Result<()> {
         tokio::time::timeout(
             Duration::from_secs(2),
-            client.clone().get_cluster_status(GetClusterStatusRequest {}),
+            client
+                .clone()
+                .get_cluster_status(GetClusterStatusRequest {}),
         )
         .await
         .map_err(|_| anyhow!("health check timeout"))?

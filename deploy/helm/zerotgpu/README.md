@@ -39,10 +39,39 @@ helm install zerotgpu ./deploy/helm/zerotgpu
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `gateway.replicaCount` | Number of gateway replicas | `3` |
+| `gateway.deviceApi.baseUrl` | HTTPS base URL for Space Device API startup reports | `""` |
+| `gateway.deviceApi.maxDurationSeconds` | Maximum accepted `durationSeconds` per GPU request | `120` |
+| `gateway.deviceApi.signingSecret.existingSecret` | Existing Kubernetes Secret containing the shared signing key | `""` |
+| `gateway.deviceApi.signingSecret.key` | Key in the existing Secret | `device-api-signing-secret` |
+| `gateway.grpcTls.existingSecret` | Gateway client certificate and trusted CA Secret | `zerotgpu-gateway-grpc-tls` |
+| `gateway.grpcTls.schedulerServerName` | DNS SAN checked for the scheduler gRPC server | `zerotgpu-scheduler` |
+| `gateway.grpcTls.nodeAgentServerName` | DNS SAN checked for node-agent gRPC servers | `zerotgpu-node-agent` |
 | `scheduler.replicaCount` | Number of scheduler replicas | `2` |
 | `nodeAgent.enabled` | Enable node agent DaemonSet | `true` |
 | `etcd.replicaCount` | Number of etcd replicas | `3` |
 | `s3.enabled` | Enable S3 L3 cache | `false` |
+
+### gRPC mTLS
+
+The gateway chart requires `gateway.grpcTls.existingSecret` and always configures
+gRPC with mTLS. The referenced Secret must contain the trusted internal CA and
+the gateway client identity under the configured keys (`ca.crt`, `tls.crt`,
+`tls.key` by default). Scheduler and node-agent deployments must use certificates
+signed by that CA, require client certificates from the same controlled CA, and
+listen on TLS-enabled gRPC endpoints. Server certificates must contain the
+configured DNS SANs. Use distinct workload certificates and restrict CA issuance
+to the service identities that are allowed to connect.
+
+The raw Kubernetes manifests reference `zerotgpu-gateway-grpc-tls`,
+`zerotgpu-scheduler-grpc-tls`, and `zerotgpu-node-agent-grpc-tls`; each should
+contain `ca.crt`, `tls.crt`, and `tls.key`. Scheduler and node-agent Secrets
+must also contain `allowed-peer-cert-sha256`, a comma-separated lowercase
+SHA-256 fingerprint allowlist of authorized client leaf certificates (hex
+colons are accepted). Scheduler's list must include its authorized Gateway,
+Node Agent, and Raft peer certificates; Node Agent's list should include only
+the authorized Gateway certificate. Keep these allowlists current during
+certificate rotation. The gateway and scheduler must also read the same
+`signing-secret` key from the `zerotgpu-device-api` Secret.
 
 ### Example: Production Configuration
 
@@ -50,6 +79,12 @@ helm install zerotgpu ./deploy/helm/zerotgpu
 # production-values.yaml
 gateway:
   replicaCount: 5
+  deviceApi:
+    baseUrl: "https://zerotgpu.example.com"
+    maxDurationSeconds: 120
+    signingSecret:
+      existingSecret: "zerotgpu-device-api"
+      key: "signing-key"
   autoscaling:
     enabled: true
     minReplicas: 3
@@ -78,13 +113,11 @@ scheduler:
 
 nodeAgent:
   config:
-    workerPoolSize: 8
     aotCacheMaxBytes: 1099511627776  # 1TB
   resources:
     limits:
       cpu: 16000m
       memory: 32Gi
-      nvidia.com/gpu: 1
 
 etcd:
   persistence:
@@ -122,6 +155,28 @@ ingress:
       hosts:
         - zerotgpu.example.com
 ```
+
+ZeroGPU-enabled Spaces require `gateway.deviceApi.baseUrl` and the referenced
+Secret key to be configured. The signing key must contain at least 32 bytes and
+must be identical across all Gateway replicas. The chart does not create or
+populate this Secret. Production deployments must terminate HTTPS at the
+configured Device API URL; loopback HTTP is intended only for local testing.
+
+Before deploying the Node Agent, configure MIG through the NVIDIA GPU Operator
+and wait for the node label `nvidia.com/mig.config.state=success`. The agent
+does not create or reset MIG instances, and its worker pool is built from
+driver-reported MIG UUIDs and profiles at startup. Nodes without a discovered
+profile providing at least 48 GB of isolated memory fail closed and are not
+eligible for GPU work. Profile names and supported combinations are hardware-
+and driver-specific; do not copy H200 layouts onto RTX PRO 6000 nodes.
+
+The node must also have a current NVIDIA CDI spec in `/var/run/cdi` that lists
+the configured MIG instances. Regenerate the spec after applying a MIG layout;
+NVIDIA's automatic CDI refresh does not detect MIG reconfiguration. The
+Node Agent mounts this spec read-only and launches each task with the CDI name
+for exactly one discovered MIG instance. User-supplied
+`NVIDIA_VISIBLE_DEVICES`, `CUDA_VISIBLE_DEVICES`, and
+`NVIDIA_DRIVER_CAPABILITIES` values are rejected for GPU tasks.
 
 ### Example: Development Configuration
 

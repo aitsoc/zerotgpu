@@ -1,28 +1,37 @@
-# Repository Guidelines
+# ZeroTGPU Repository Guidelines
 
 ## Project Structure & Module Organization
 
-This repository is a compact Rust design workspace, not yet a full Cargo package.
+This repository is a Cargo workspace declared in `Cargo.toml`.
 
-- `lib.rs`: primary implementation of the ADAPT scheduler, including core types, scoring logic, quota handling, and inline tests.
-- `ALGORITHM.md`: algorithm specification for ADAPT, including scheduling theory and scoring formulas.
-- `ARCHITECTURE_v4_FINAL.md`: system-level architecture and deployment design for the broader ZeroGPU platform.
-
-Keep new scheduler logic in `lib.rs` unless you first introduce `src/` and `tests/`. Update the Markdown specs alongside behavior changes.
+- `crates/api-gateway/`: HTTP routes, API contracts, and SSE.
+- `crates/global-scheduler/`: queueing, dispatch, and cluster state.
+- `crates/node-agent/`: node-local execution and worker supervision.
+- `crates/gittins-engine/`: scheduling policy and scoring.
+- `crates/proto-definitions/`: gRPC/protobuf contracts.
+- `crates/runtime-bridge/`: CUDA/NVML boundary.
+- `crates/shared-utils/`: shared configuration, tracing, and metrics.
+- `worker-runtime/`: Python worker and model adapters.
+- `python-sdk/`: experimental SDK, not a drop-in replacement for official
+  Hugging Face `spaces`.
+- `docs/HF_ZEROGPU_COMPAT_SPEC.md`: compatibility target, gap analysis, and
+  phased acceptance criteria.
 
 ## Build, Test, and Development Commands
 
-There is no `Cargo.toml`, so use direct Rust tooling:
+- `cargo fmt --all -- --check`: check Rust formatting.
+- `cargo test --workspace`: run Rust workspace tests.
+- `cargo clippy --workspace --all-targets`: run Rust lint checks.
+- `python3 worker-runtime/test_python_worker.py`: run Python worker tests.
+- `python3 worker-runtime/test_torch_adapter.py`: run Torch adapter tests.
 
-- `rustfmt lib.rs`: format the Rust source file.
-- `rustc --edition=2021 --test lib.rs -o /tmp/zerotgpu-tests && /tmp/zerotgpu-tests`: compile and run the inline unit and async tests.
-- `rustc --edition=2021 lib.rs`: quick syntax check; this may fail when external crates are needed.
-
-If this becomes a Cargo crate, standardize on `cargo fmt`, `cargo clippy`, and `cargo test`.
+Cargo commands may require access to the configured Cargo registry and
+configuration. If the sandbox denies that access, report the exact blocked
+path; do not retry through another tool.
 
 ## Coding Style & Naming Conventions
 
-Use Rust conventions already present in `lib.rs`:
+Use existing crate-local Rust and Python conventions:
 
 - Four-space indentation.
 - `CamelCase` for types and enums, `snake_case` for functions, methods, fields, and tests.
@@ -31,11 +40,14 @@ Use Rust conventions already present in `lib.rs`:
 
 ## Testing Guidelines
 
-Tests live in the inline `mod tests` block near the end of `lib.rs`. Follow the existing pattern:
+Add focused tests beside the affected crate or worker module. Rust tests follow
+the owning crate's existing structure; Python worker tests live under
+`worker-runtime/`.
 
-- Name tests after the behavior being protected, for example `urgency_exact_continuity_at_breakpoints`.
-- Add regression tests for each bug fix or scoring rule change.
-- Cover edge cases around NaN handling, monotonicity, fairness floors, quota limits, and EDF dispatch behavior.
+- Name tests after the behavior being protected.
+- Add regression tests for each behavior change.
+- Cover relevant edge cases around scheduler ordering, quota/lease behavior,
+  worker failures, and explicit runtime configuration.
 
 ## Commit & Pull Request Guidelines
 
@@ -47,4 +59,5 @@ Git history is not available here, so use a clean conventional style:
 
 ## Documentation Sync
 
-Any change to scoring, fairness, quotas, or queue behavior should update both `lib.rs` and the relevant design doc.
+Any change to scoring, fairness, quota, lease, Device API, or worker behavior
+must update the relevant normative design document and conformance tests.

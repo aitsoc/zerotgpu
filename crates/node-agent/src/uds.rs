@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use crate::aot_cache::AotCache;
 use crate::checkpoint::{
-    build_execution_plan, restore_checkpoint, save_checkpoint, save_checkpoint_with_progress,
-    PreemptionLevel, RestoreContext, ResumeStrategy,
+    PreemptionLevel, RestoreContext, ResumeStrategy, build_execution_plan, restore_checkpoint,
+    save_checkpoint, save_checkpoint_with_progress,
 };
-use proto_definitions::gittins::CheckpointHandle;
 use anyhow::Context;
+use proto_definitions::gittins::CheckpointHandle;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -304,7 +304,7 @@ mod tests {
             &WorkerExecuteRequest {
                 job_id: "job-1".into(),
                 node_id: "node-1".into(),
-                slice_id: "node-1:3g.71gb:0".into(),
+                slice_id: "node-1:large:0".into(),
                 timeout_secs: 10,
                 restore_context: None,
             },

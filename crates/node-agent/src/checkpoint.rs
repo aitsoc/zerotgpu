@@ -230,7 +230,7 @@ impl PreemptionCoordinator {
         // Send SIGTERM
         #[cfg(unix)]
         {
-            use nix::sys::signal::{kill, Signal};
+            use nix::sys::signal::{Signal, kill};
             use nix::unistd::Pid;
             let _ = kill(Pid::from_raw(worker_pid as i32), Signal::SIGTERM);
         }
@@ -258,7 +258,7 @@ impl PreemptionCoordinator {
     async fn sigkill_force_terminate(&self, worker_pid: u32) -> Result<()> {
         #[cfg(unix)]
         {
-            use nix::sys::signal::{kill, Signal};
+            use nix::sys::signal::{Signal, kill};
             use nix::unistd::Pid;
             let _ = kill(Pid::from_raw(worker_pid as i32), Signal::SIGKILL);
         }
@@ -301,7 +301,7 @@ pub fn save_checkpoint_with_progress(
         activation_ranges: vec![(layer_index, layer_index.saturating_add(1))],
     };
     let payload_bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
-    let payload_sha256 = format!("{:x}", Sha256::digest(&payload_bytes));
+    let payload_sha256 = crate::hex_encode(Sha256::digest(&payload_bytes));
     let _ = fs::write(&ckpt_path, payload_bytes);
 
     let now = std::time::SystemTime::now()
@@ -354,7 +354,7 @@ pub fn restore_checkpoint(handle: &CheckpointHandle) -> Result<CheckpointMeta> {
 
     let payload = fs::read(&ckpt_path)
         .with_context(|| format!("read checkpoint payload: {}", ckpt_path.display()))?;
-    let actual_sha256 = format!("{:x}", Sha256::digest(&payload));
+    let actual_sha256 = crate::hex_encode(Sha256::digest(&payload));
     if actual_sha256 != meta.payload_sha256 {
         anyhow::bail!(
             "checkpoint checksum mismatch for job {}: expected {}, got {}",

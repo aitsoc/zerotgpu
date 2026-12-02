@@ -5,9 +5,9 @@
 ///   Resource Status: Worker health, MIG utilization, backpressure level
 ///   Quota & Fairness: per-space overrun rate, prior mode, VFT slack
 use prometheus::{
+    Gauge, GaugeVec, Histogram, HistogramOpts, IntGauge, IntGaugeVec, Opts, Registry,
     register_gauge_vec_with_registry, register_histogram_with_registry,
-    register_int_gauge_vec_with_registry, register_int_gauge_with_registry, Gauge, GaugeVec,
-    Histogram, HistogramOpts, IntGauge, IntGaugeVec, Opts, Registry,
+    register_int_gauge_vec_with_registry, register_int_gauge_with_registry,
 };
 
 #[derive(Clone)]

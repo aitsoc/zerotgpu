@@ -7,7 +7,7 @@
 ///
 /// OpenTelemetry OTLP exporter reserved interface (P3 phase integration with Jaeger/Tempo).
 use tracing::Level;
-use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Initialize tracing.
 ///

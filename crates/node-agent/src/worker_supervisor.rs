@@ -239,8 +239,13 @@ mod tests {
     fn make_worker(id: usize) -> Worker {
         Worker {
             worker_id: id,
-            slice_id: format!("3g.71gb:{id}"),
-            cuda_visible_devices: format!("MIG-GPU-0/{id}/0"),
+            slice_id: format!("large:{id}"),
+            gpu_size: "large".into(),
+            profile: "test-48gb".into(),
+            parent_gpu_index: 0,
+            mig_device_index: id,
+            cdi_device: format!("nvidia.com/gpu=0:{id}"),
+            cuda_visible_devices: format!("MIG-TEST-GPU/large/{id}"),
             socket_path: format!("/tmp/worker-{id}.sock"),
         }
     }
