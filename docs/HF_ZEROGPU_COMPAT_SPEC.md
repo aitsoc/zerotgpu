@@ -2665,22 +2665,23 @@ Then 它有自己的 120s 共享池
 
 ## 14. 现有实现差距（Gap Analysis）
 
-> 代码差距基线：2026-12-01。placement epoch fencing、grant/quota 持久原子操作及签名身份绑定的 `/startup-report` 控制面状态转换已实现；本轮编译检查通过，但尚未运行单元测试、conformance 或 Linux/GPU 验收。  
-> 结论：ZeroTGPU 当前为 **L0（语法相似）**。它与 L2 的差距不是补几个 HTTP 端点，而是 **Space 运行模型、租约模型、配额账本、GPU 隔离模型** 四处的结构性缺口。
+> 代码差距基线：2026-12-02。placement epoch fencing、device grant 生命周期（`/schedule`、SSE 排队、`/allow`、`/release`、`/revoke`）、配额预留/结算账本、SHA-256 token 摘要、PID/cgroup 校验、CDI + cgroup v2/eBPF 设备访问与 gRPC mTLS 均已实现；workspace 单元测试通过，但尚未运行官方客户端 conformance 或 Linux/GPU 硬件验收。
+>
+> 结论：ZeroTGPU 当前仍为 **L0（语法相似）**。它与 L2 的差距不在 Device API 端点本身，而在 **官方 `spaces` 运行时、真实用户函数执行、跨存储事务/崩溃恢复与硬件验收**。
 
 ### 14.1 能力判定总表
 
 | 能力 | 当前状态 | L2 要求 | 判定 |
 |---|---|---|---|
 | `@spaces.GPU` 语法 | 自研 `python-sdk/zerotgpu` 提供同名装饰器 | 使用官方 `spaces` 包 | ❌ 仅 L0 |
-| Device API | `/startup-report` 身份/readiness 控制面、`/queue-size`、`/schedule` 参数校验与非法时长响应已实现 | `/schedule` 成功租约分配、官方响应/SSE、`/allow` `/release` 及官方运行时集成缺失 | ❌ |
-| 租约 | 无 | `allowToken` 绑定 Space/PID/GPU/时间 | ❌ |
-| Space 运行时 | Gateway 部署控制面已调用 Scheduler placement 并启动/停止长驻 Node Agent 容器；尚未加入应用 readiness/Ingress/官方 fork worker | Gradio 容器 + 官方 `spaces` + 进程内 fork | ❌ |
+| Device API | `/startup-report`、`/schedule`（含 SSE 排队票据）、`/allow`、`/release`、`/queue-size` 与签名身份绑定均已实现 | 官方 `spaces` 客户端回放、chunk 纪律与 C9/C10/C14 一致性测试 | ❌ 未做 conformance，不能宣称 L1 |
+| 租约 | grant 生命周期、SHA-256 token 摘要、Space/revision/PID/GPU 绑定、allow/release/revoke 与审计查询已实现 | 复用租约计费、TTL 回收与跨存储事务/崩溃恢复 | ⚠️ |
+| Space 运行时 | Gateway + Scheduler placement 启动/停止长驻 Node Agent 容器，并带 readiness 回报 | Ingress、revision rollout、官方 `spaces` 进程内 fork worker | ❌ |
 | CUDA 模拟 | 无 | `torch.patch/pack/move/init` | ❌ |
 | 用户函数执行 | 当前 Worker 要求显式 adapter；尚未执行 Space 原函数 | 在真实 GPU 执行原函数 | ❌ |
-| 配额账本 | 无 | 24h 窗口、预留、结算、overquota | ❌ |
-| 匿名档位 | 无 | Space 级共享池 120s/24h | ❌ |
-| MIG 容量 | 节点心跳基于空闲真实 MIG slot 派生 | 全局原子 UUID lease、重试/排队 | ⚠️ 无 scheduler 持久化 UUID lease；陈旧心跳/并发派发仍可能导致任务失败 |
+| 配额账本 | 24h 窗口、预留/结算、overquota 与持久化已实现 | HF 五档 tier 语义与匿名 Space 共享池 | ⚠️ |
+| 匿名档位 | 匿名请求使用全局 `hf-device-anonymous` scope；`UserTier` 仍无 `Anonymous` | Space 级共享池 120s/24h | ❌ |
+| MIG 容量 | 心跳上报真实 MIG slot；Scheduler 按 UUID 预留 grant 并对 quota 失败补偿 | 跨 key 原子事务、陈旧心跳/并发派发验收 | ⚠️ |
 | 官方客户端回放 | 无 | Conformance Harness | ❌ |
 | L3 Hub API | 无 | runtime/hardware/quota/logs | ❌（完整平台目标必需） |
 
@@ -2688,20 +2689,20 @@ Then 它有自己的 120s 共享池
 
 | 现状 | 证据 | 差距 | 优先级 |
 |---|---|---|---|
-| `GET /queue-size` 和签名身份绑定的 startup-report 已实现；`POST /device/:identity/schedule` 校验身份、必填参数、token 冲突与非法时长 | `crates/api-gateway/src/routes/mod.rs`、`device_identity.rs`、`space_store.rs` | 合法 schedule 仍显式返回 503：持久设备租约/配额编排、`ScheduleResponse`、SSE、`/allow`、`/release` 未接通；startup-report 也未由官方 Space fork worker 触发；不能宣称 L1 兼容 | P0 |
+| `GET /queue-size`、签名身份绑定的 startup-report、`/schedule`（含 SSE 排队票据）、`/allow`、`/release`、`/revoke` 已实现 | `crates/api-gateway/src/routes/mod.rs`、`device_identity.rs`、`space_store.rs`、`crates/global-scheduler/src/{lib.rs,service.rs,state.rs}` | 官方客户端回放/chunk 纪律、Space 侧 fork worker 触发与 C9/C10/C14 验收未完成；不能宣称 L1 兼容 | P0 |
 | `PredictPayload` 只有 `user_id/space_id/tier/gpu_size/duration_hint_secs/image_ref/env_vars/secrets` | 同文件 `:80-92` | 无 `cgroupPath`、`taskId`、`enableQueue`、`tokenVersion`、`token`；无 `allowToken` | P0 |
 | `/predict` 不接受 `function_name/args/kwargs` | 网关结构体与 `python-sdk/zerotgpu/client.py` 不一致 | 用户函数参数无法到达执行端 | P0 |
-| 无 SSE 队列 | 现有 `/tasks/:job_id/events/stream` 是任务事件流，不是 `/schedule` 协议 | 无 `event: ping/failed/succeeded`、无 chunk 纪律 | P0 |
-| 认证是本地 JWT secret + 静态 `enterprise-token` | `crates/api-gateway/src/auth.rs:31`、`:75` | 无 `X-IP-Token`、无匿名、无 `tokenVersion=2`、无 token 回退 | P0 |
-| 无响应头枚举 | — | `X-Authenticated`/`X-Queuing-Reason`/`X-Approve-Result` 缺失 | P0 |
-| gRPC `SubmitTaskRequest` 无 principal/lease/cgroup/task_id/grant_id | `crates/proto-definitions/proto/scheduler.proto` | 控制面无法承载官方租约语义 | P0 |
+| `/schedule` 已有 SSE 排队票据（ping/failed/succeeded 事件） | `crates/api-gateway/src/routes/mod.rs`、`crates/global-scheduler/src/state.rs` | 尚未由官方 `sse_parse()` 按 chunk 回放验证；重复 `succeeded` 缓解与客户端断连 orphan 回收需一致性测试 | P0 |
+| 本地 JWT + 静态 enterprise-token 仍用于 `/predict`；Device API 使用签名 placement 身份与 SHA-256 token scope | `crates/api-gateway/src/auth.rs`、`device_identity.rs`、`routes/mod.rs` | 官方 `X-IP-Token` 语义、token 回退与五档 tier 映射未验证 | P0 |
+| `x-approve-result`、`x-queuing-reason`、`x-authenticated` 已按官方枚举返回 | `crates/api-gateway/src/routes/mod.rs` | 需 conformance 验证所有分支与非法值处理 | P0 |
+| 新增 device grant RPC 已携带 principal/quota scope/cgroup/task id/grant id | `crates/proto-definitions/proto/scheduler.proto` | 旧 `SubmitTaskRequest` 仍无这些字段；两协议面未统一 | P0 |
 | `duration_hint * 1.5` 统一超时 | `crates/global-scheduler/src/lib.rs:650`、`:681` | 未区分 size/profile；xlarge 被错误乘 1.5 | P1 |
 
 ### 14.3 运行时层差距
 
 | 现状 | 证据 | 差距 | 优先级 |
 |---|---|---|---|
-| Scheduler 通过持久 StateStore CAS 分配带 epoch 的 Space placement，并提供 get/claim/transition gRPC；Gateway 依赖 Scheduler placement 路由到 Node Agent，Start/Stop 携带 epoch；签名 `/startup-report` 推进 Scheduler 与 Space Store 的 readiness 状态 | `crates/global-scheduler/src/state.rs`、`crates/global-scheduler/src/service.rs`、`crates/proto-definitions/proto/scheduler.proto`、`crates/api-gateway/src/routes/mod.rs`、`device_identity.rs`、`space_store.rs`、`crates/node-agent/src/service.rs` | Space Store 与 Scheduler 仍是两套存储、未实现跨存储事务及完整迁移；Scheduler/Node Agent RPC 尚无 workload identity/mTLS；没有应用端口探测/Ingress/流量切换或 revision rollout/rollback；startup-report 尚未接入官方 Space fork worker | P0（架构级） |
+| Scheduler 通过持久 StateStore CAS 分配带 epoch 的 Space placement，并提供 get/claim/transition gRPC；Gateway 依赖 Scheduler placement 路由到 Node Agent，Start/Stop 携带 epoch；签名 `/startup-report` 推进 Scheduler 与 Space Store 的 readiness 状态 | `crates/global-scheduler/src/state.rs`、`crates/global-scheduler/src/service.rs`、`crates/proto-definitions/proto/scheduler.proto`、`crates/api-gateway/src/routes/mod.rs`、`device_identity.rs`、`space_store.rs`、`crates/node-agent/src/service.rs` | Space Store 与 Scheduler 仍是两套存储、未实现跨存储事务及完整迁移；gRPC mTLS 与证书白名单已配置，但 workload identity 绑定与轮换流程未验收；没有应用端口探测/Ingress/流量切换或 revision rollout/rollback；startup-report 尚未接入官方 Space fork worker | P0（架构级） |
 | node-agent 保留每任务 Podman + UDS worker 路径，并提供按 Space/revision 命名的 detached-container `StartSpace`/`StopSpace` RPC；容器可注入 ZeroGPU Device API URL；孤儿清理器仅清理带 `job-id` 的任务容器 | `crates/node-agent/src/service.rs`、`container_runtime.rs`、`reaper.rs`、`crates/proto-definitions/proto/scheduler.proto` | 长驻容器尚无端口发布/Ingress、应用监听探测、官方 `spaces` fork worker 集成或 PID/cgroup GPU 授权 | P0（架构级） |
 | 默认不再隐式选择 Echo；未配置 `ZEROTGPU_MODEL_ADAPTER` 时 Worker 明确失败，但执行路径仍只调 adapter | `worker-runtime/python_worker.py::_load_model_adapter`、`_execute_inference` | 避免合成结果伪装成功；仍未执行 Space 用户函数 | P0 |
 | 自研 `class spaces`，默认 `duration=30`，装饰时校验 size，async 走 `to_thread` | `python-sdk/zerotgpu/decorator.py:18`、`:30-38`、`:90-93` | 与官方语义不符；不得进入 L2 生产路径 | P0 |
@@ -2716,7 +2717,7 @@ Then 它有自己的 120s 共享池
 | 现状 | 证据 | 差距 | 优先级 |
 |---|---|---|---|
 | `UserTier` 只有 `Free/Pro/Enterprise`；权重 1.0/1.5/3.0 | `crates/gittins-engine/src/lib.rs:41-45` | 缺 Anonymous、Team；层次与 HF 的 Low/Medium/Highest 不对应 | P0 |
-| Scheduler 提供 `schedule_device_grant`，要求 Space placement 为 ready，在该 Space 所在节点 CAS 预留 GPU UUID，并对 quota-account grant 预留失败执行补偿；grant 仅存 SHA-256 token digest，校验 GPU 倍数和状态身份 | `crates/global-scheduler/src/lib.rs`、`crates/global-scheduler/src/state.rs` | GPU UUID lease 与 quota grant 仍是跨 key 的补偿式操作、崩溃窗口未由事务/reconciler 消除；方法尚未经受认证的 RPC/HTTP 暴露；`/schedule` 成功协议、HF 权益/匿名池、队列/SSE 与 PID 授权仍缺失 | P0 |
+| Scheduler 的 device grant 要求 Space placement ready，按 UUID CAS 预留 GPU，并对 quota 预留失败补偿；token 仅存 SHA-256 摘要；grant/allow/release/revoke 已通过 gRPC 与 HTTP 暴露 | `crates/global-scheduler/src/lib.rs`、`service.rs`、`state.rs`、`crates/api-gateway/src/routes/mod.rs` | 跨 key 补偿仍有崩溃窗口；Strict Mode 优先级、HF 五档权益/匿名池与 resident worker 复用计费未实现 | P0 |
 | `GpuSize::quota_multiplier()` 已是 1/2 | `gittins-engine` | 此值不是设备隔离或全局原子资源预留；没有 scheduler 持久化 UUID lease | P0 |
 | ADAPT 为主排序，VFT 软约束 | `crates/global-scheduler/src/lib.rs`、`gittins-engine/src/vft.rs` | Strict Mode 需 tier→quota→duration 优先，ADAPT 只做 tie-breaker | P0 |
 | 软队列每轮只派发一个 | `global-scheduler` | 吞吐不足；队列积压 | P1 |
@@ -2734,7 +2735,7 @@ ZeroGPU Space 启动回报需要配置 `ZEROTGPU_DEVICE_API_BASE_URL` 和至少 
 | `large_free`/`xlarge_free` 容量 | `crates/node-agent/src/heartbeat.rs`、`scheduler.proto` | 由节点空闲真实 MIG slot 派生；任务调度仍依赖心跳快照，Space grant 路径虽然已按时间戳拒绝陈旧节点，仍需集群并发压力和故障注入验收 | P0 |
 | Node Agent inventory | `crates/runtime-bridge/src/nvml.rs`、`crates/node-agent/src/worker_pool.rs` | 已增加多 GPU UUID/profile/model 只读发现、RTX PRO 精确 profile allowlist 和 CDI 单实例绑定；尚未在目标 GPU/CDI 节点验证 | P0（硬件验收） |
 | MIG profile 配置 | GPU Operator/节点部署配置 | Node Agent 不再创建/重置实例；部署依赖管理员预置 Operator MIG config，并在布局变化后刷新 CDI spec | P0（部署前置条件） |
-| GPU 清理/租约撤销 | `crates/node-agent/src/container_runtime.rs` | CDI 限定设备注入；仍缺正式 Space grant/release、PID/cgroup fencing 与跨租户清理验收 | P0 |
+| GPU 清理/租约撤销 | `crates/node-agent/src/{container_runtime.rs,device_access.rs,service.rs}` | CDI 单实例注入、grant/release/revoke 与 PID/cgroup/UID fencing 已实现；跨租户清理与崩溃恢复仍需硬件故障注入验收 | P0 |
 | 无 `/proc/driver/nvidia/gpus` 只读挂载 | — | 配置探测失败 | P1 |
 | 无 `xlarge_threshold` 处理 | — | 缺省请求仍按 large；应记录客户端 quirk，不擅自预占 2× | P1 |
 
@@ -2742,11 +2743,11 @@ ZeroGPU Space 启动回报需要配置 `ZEROTGPU_DEVICE_API_BASE_URL` 和至少 
 
 | 现状 | 差距 | 优先级 |
 |---|---|---|
-| 无租约、无 PID/cgroup 校验 | 任何进程只要拿到 token 就可能用 GPU | P0 |
-| 无设备访问撤销 | `release` 后进程仍可能持有设备句柄 | P0 |
-| Podman 网络 `none` + env secrets | 缺 cgroup、capabilities、seccomp、只读根 FS 的系统化验证 | P1 |
-| 无 `allowToken` 脱敏 | 查询参数可能进入访问日志 | P0 |
-| 无 schedule/allow/release 审计 | 无法追责/对账 | P0 |
+| grant 仅存 SHA-256 token 摘要；allow 校验 PID/cgroup/UID 与 Space 归属 | 跨租户句柄回收、崩溃后残留上下文仍需故障注入验证 | P0 |
+| `release` / `revoke` 已撤销 grant 并回收设备访问 | resident worker 的复用租约与 TTL 未实现 | P0 |
+| Podman 网络 `none` + env secrets + CDI 单实例注入 | 缺 capabilities、seccomp、只读根 FS 的系统化验证 | P1 |
+| `allowToken` 以摘要持久化，明文仅通过本地响应传递 | 需验证访问日志不含明文 token | P0 |
+| Space audit 与 grant 生命周期事件可查询 | 计费对账与跨存储事务审计未完成 | P0 |
 | 无跨 Space GPU 清理验证 | 显存/共享内存/offload 残留 | P1 |
 
 ### 14.7 可观测性与测试差距

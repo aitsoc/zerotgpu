@@ -4,9 +4,11 @@ This document describes practical deployment patterns for running ZeroTGPU in lo
 
 ## Deployment Modes
 
-### Mode 1: Local In-Memory Development
+### Mode 1: Local In-Memory Development (optional)
 
-Use this mode when you want a fast, single-machine setup.
+The scheduler defaults to TiKV, so this mode must be selected explicitly with a
+JSON configuration that sets the in-memory state backend. The gateway defaults
+to in-memory state. Use this mode when you want a fast, single-machine setup.
 
 Characteristics:
 
@@ -16,9 +18,10 @@ Characteristics:
 - one or more node agents
 - HTTP gateway for ingress
 
-### Mode 2: Distributed Scheduler With Tikv
+### Mode 2: Distributed Scheduler With Tikv (default)
 
-Use this mode when you want shared state, node TTL, and scheduler leader election.
+This is the default mode. It provides shared state, node TTL, and scheduler
+leader election.
 
 Characteristics:
 
@@ -34,15 +37,21 @@ Characteristics:
 - `global-scheduler` metrics: `127.0.0.1:9090`
 - `node-agent` gRPC: `127.0.0.1:50052`
 - `node-agent` metrics: `127.0.0.1:9091`
-- `tikv`: `127.0.0.1:2379`
+- TiKV PD (`tikv_pd_endpoints`): `127.0.0.1:2379`
 
 ## gRPC Transport Security
 
 Local development may use plaintext gRPC only when both the client endpoint and
 server bind address are loopback. Any non-loopback gRPC connection requires
 `ZEROTGPU_GRPC_MTLS_ENABLED=true`, a trusted CA file, and a client certificate
-and key. Scheduler and node-agent servers request and verify client certificates
-against that CA.
+and key. Configure them with `ZEROTGPU_GRPC_CA_CERT_PATH`,
+`ZEROTGPU_GRPC_IDENTITY_CERT_PATH` and
+`ZEROTGPU_GRPC_IDENTITY_KEY_PATH`. Scheduler and node-agent servers request and
+verify client certificates against that CA. Client-side server-name checks use
+`ZEROTGPU_GRPC_SCHEDULER_SERVER_NAME` and
+`ZEROTGPU_GRPC_NODE_AGENT_SERVER_NAME`. Device API deployments additionally use
+`ZEROTGPU_DEVICE_API_SIGNING_SECRET`, `ZEROTGPU_DEVICE_API_BASE_URL` and
+`ZEROTGPU_DEVICE_API_MAX_DURATION_SECS`.
 
 For Kubernetes, mount a separate workload certificate Secret into each service.
 Each Secret must provide `ca.crt`, `tls.crt`, and `tls.key`; the static manifests
@@ -121,11 +130,18 @@ Each scheduler instance in tikv mode should have a unique:
 
 Shared scheduler values in tikv mode should include:
 
-- `state_backend = Tikv`
-- `tikv_endpoints`
-- `tikv_prefix`
-- `node_lease_ttl_secs`
-- `election_lease_ttl_secs`
+- `state_backend`: `"ti-k-v"` in JSON (the `StateBackend::TiKV` variant uses serde kebab-case)
+- `tikv_pd_endpoints`
+- `scheduler_id`
+- `raft_node_id`
+- `raft_peers`
+- `chitchat_listen_addr`
+- `chitchat_seeds`
+- `d_engine_config_raw`
+- `device_api_signing_secret`
+
+The gateway's equivalent prefix setting is `space_store_prefix` (default
+`"zerotgpu:gateway"`); there is no `tikv_prefix` field.
 
 ## ZeroGPU Node Agent Requirements
 
@@ -191,10 +207,11 @@ If a worker subprocess exits:
 
 ## Operational Notes
 
-- The current repository defaults to `InMemory` scheduler state; tikv mode must be enabled by configuration.
+- The scheduler defaults to TiKV state with `tikv_pd_endpoints = ["127.0.0.1:2379"]`; in-memory mode must be selected explicitly via JSON config. The gateway defaults to in-memory state.
 - Worker subprocess output is currently suppressed by design; use task events and metrics for visibility.
 - AoT cache artifacts and checkpoints are written to local filesystem paths under the configured `uds_root` and `/tmp/zerotgpu/checkpoints`.
-- This repository currently lacks full environment-variable loading and production packaging; deployment is easiest through direct Rust binaries.
+- Endpoints, gRPC mTLS and Device API settings are loaded from environment variables; config files are selected with `ZEROTGPU_GATEWAY_CONFIG`, `ZEROTGPU_SCHEDULER_CONFIG` and `ZEROTGPU_NODE_AGENT_CONFIG`. The state backend itself still requires a JSON config or its default.
+- The static scheduler manifest still sets `ZEROTGPU_STATE_BACKEND=etcd`, `ZEROTGPU_ETCD_ENDPOINTS` and `ZEROTGPU_SCHEDULER_ID`, and the node-agent manifest sets `ZEROTGPU_NODE_ID`; these variables are not read by the current code and have no effect. Supply a JSON config instead.
 
 ## Example Validation Flow
 
@@ -205,5 +222,5 @@ After all services are up:
 3. `curl http://127.0.0.1:9090/metrics`
 4. `curl http://127.0.0.1:9091/metrics`
 5. submit a task through `/predict`
-6. stream `/tasks/:job_id/events/stream`
+6. stream `/tasks/{job_id}/events/stream`
 7. confirm node and dispatch metrics change as expected

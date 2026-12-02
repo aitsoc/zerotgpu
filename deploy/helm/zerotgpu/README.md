@@ -7,7 +7,12 @@ This Helm chart deploys ZeroTGPU, a distributed GPU scheduling system with ADAPT
 - Kubernetes 1.20+
 - Helm 3.0+
 - NVIDIA GPU Operator installed
-- StorageClass for persistent volumes (for etcd)
+- A TiKV cluster reachable from the scheduler (`tikv_pd_endpoints`, default `127.0.0.1:2379`)
+
+This chart currently renders only the gateway deployment. Scheduler and node
+agent must be deployed with the static manifests in `deploy/k8s/`; the `etcd`
+and monitoring values below are retained for compatibility but have no rendered
+resources.
 
 ## Installation
 
@@ -48,8 +53,11 @@ helm install zerotgpu ./deploy/helm/zerotgpu
 | `gateway.grpcTls.nodeAgentServerName` | DNS SAN checked for node-agent gRPC servers | `zerotgpu-node-agent` |
 | `scheduler.replicaCount` | Number of scheduler replicas | `2` |
 | `nodeAgent.enabled` | Enable node agent DaemonSet | `true` |
-| `etcd.replicaCount` | Number of etcd replicas | `3` |
+| `etcd.*` | Legacy values; no etcd resources are rendered and the scheduler does not read etcd settings | — |
 | `s3.enabled` | Enable S3 L3 cache | `false` |
+
+The scheduler's state backend is selected through its JSON config
+(`state_backend`, `tikv_pd_endpoints`), not through these values.
 
 ### gRPC mTLS
 
@@ -70,8 +78,11 @@ SHA-256 fingerprint allowlist of authorized client leaf certificates (hex
 colons are accepted). Scheduler's list must include its authorized Gateway,
 Node Agent, and Raft peer certificates; Node Agent's list should include only
 the authorized Gateway certificate. Keep these allowlists current during
-certificate rotation. The gateway and scheduler must also read the same
-`signing-secret` key from the `zerotgpu-device-api` Secret.
+certificate rotation. The raw manifests read the signing key from the
+`signing-secret` key of the `zerotgpu-device-api` Secret; this chart reads the
+key configured by `gateway.deviceApi.signingSecret.key` (default
+`device-api-signing-secret`). The scheduler must use the same secret value, but
+this chart does not render a scheduler Deployment.
 
 ### Example: Production Configuration
 
@@ -84,7 +95,7 @@ gateway:
     maxDurationSeconds: 120
     signingSecret:
       existingSecret: "zerotgpu-device-api"
-      key: "signing-key"
+      key: "device-api-signing-secret"
   autoscaling:
     enabled: true
     minReplicas: 3
@@ -119,10 +130,7 @@ nodeAgent:
       cpu: 16000m
       memory: 32Gi
 
-etcd:
-  persistence:
-    enabled: true
-    size: 50Gi
+# The scheduler uses TiKV via its JSON config, not the legacy etcd values.
 
 s3:
   enabled: true
@@ -202,10 +210,7 @@ scheduler:
       cpu: 500m
       memory: 512Mi
 
-etcd:
-  replicaCount: 1
-  persistence:
-    enabled: false
+# TiKV must be reachable from the scheduler; no chart resources are rendered.
 
 s3:
   enabled: false
@@ -235,31 +240,16 @@ helm uninstall zerotgpu
 
 ## Monitoring
 
-### Prometheus Metrics
-
-The chart includes ServiceMonitor resources for Prometheus Operator. Metrics are exposed on:
+The chart does not render ServiceMonitor, alert-rule or Grafana dashboard
+resources. The `prometheus` and `grafana` values are currently inert. Metrics
+are exposed directly by the services:
 
 - Gateway: `:8080/metrics`
-- Scheduler: `:50051/metrics`
-- Node Agent: `:50052/metrics`
+- Scheduler: `:9090/metrics`
+- Node Agent: `:9091/metrics`
 
-### Grafana Dashboards
-
-Three pre-configured dashboards are included:
-
-1. **Scheduling Performance**: Queue depth, dispatch latency, throughput
-2. **Resource Status**: GPU utilization, memory, temperature, power
-3. **Fairness Metrics**: VFT slack, quota usage, tier distribution
-
-### Alerts
-
-Prometheus alert rules are included for:
-
-- High GPU utilization (>90% for 5min)
-- High queue depth (>100 for 10min)
-- Node heartbeat missing
-- Worker pool degraded
-- Low VFT slack ratio
+`50051` and `50052` are gRPC ports, not metrics ports. JSON dashboard definitions
+are available under `deploy/grafana/dashboards/` but must be imported manually.
 
 ## Troubleshooting
 
@@ -288,8 +278,12 @@ kubectl logs -l app.kubernetes.io/component=node-agent -f
 # Port forward to gateway
 kubectl port-forward svc/zerotgpu-gateway 8080:8080
 
-# Query cluster status
-curl http://localhost:8080/api/v1/cluster/status
+# Liveness, admission snapshot and device queue depth
+curl http://localhost:8080/status
+curl http://localhost:8080/admission
+curl http://localhost:8080/queue-size
+
+# Detailed cluster status is available via the scheduler gRPC GetClusterStatus RPC
 ```
 
 ### Common Issues
@@ -302,28 +296,21 @@ Ensure NVIDIA GPU Operator is installed:
 kubectl get pods -n gpu-operator
 ```
 
-#### etcd Connection Failed
+#### TiKV Connection Failed
 
-Check etcd StatefulSet:
-
-```bash
-kubectl get statefulset zerotgpu-etcd
-kubectl logs zerotgpu-etcd-0
-```
+The scheduler connects to TiKV PD through `tikv_pd_endpoints` in its JSON config.
+Verify the PD endpoint is reachable from the scheduler pod and that `state_backend`
+is set to the TiKV variant; no etcd StatefulSet is deployed.
 
 #### High Queue Depth
 
 Scale up node agents or increase GPU capacity:
 
-```bash
-# Scale node agents (if using node pool)
-kubectl scale deployment zerotgpu-node-agent --replicas=10
-```
+Node agents run as a DaemonSet in `deploy/k8s/node-agent-daemonset.yaml`. Add GPU
+nodes to the pool (or adjust its node selector/tolerations) rather than scaling a
+Deployment.
 
 ## Support
 
-For issues and questions:
-
-- GitHub Issues: https://github.com/your-org/zerotgpu/issues
-- Documentation: https://docs.zerotgpu.io
-- Email: support@zerotgpu.io
+Open an issue in this repository; no hosted documentation or support mailbox is
+configured.

@@ -99,13 +99,16 @@ for event in client.stream_task_events(job_id):
 
 - `ZEROTGPU_GATEWAY_URL`: API Gateway URL (default: `http://127.0.0.1:8080`)
 - `ZEROTGPU_TOKEN`: JWT authentication token
-- `ZEROTGPU_SPACE_ID`: Space identifier
+- `ZEROTGPU_SPACE_ID`: Space identifier (default: `default-space`)
+- `ZEROTGPU_USER_ID`: user identity used when the decorator submits a task
+- `ZEROTGPU_TIER`: effective tier (`free`, `pro`, `enterprise`)
+- `ZEROTGPU_JWT_SECRET`: secret used to sign a token when none is supplied
 - `ZEROTGPU_LOCAL_MODE`: Set to `1` for local development (no scheduling)
 
 ### GPU Sizes
 
-- `large`: logical GPU request size; strict RTX PRO 6000 support requires a driver-reported 48GB MIG profile
-- `xlarge`: logical GPU request size; strict RTX PRO 6000 support requires a driver-reported 96GB MIG profile
+- `large`: logical GPU request size; strict hardware validation accepts only `NVIDIA RTX PRO 6000 Blackwell Server Edition` with a driver-reported 2g.48gb MIG profile
+- `xlarge`: a driver-reported 4g.96gb MIG profile, or an exclusive full GPU when MIG is disabled; other GPU models are rejected
 
 ### User Tiers
 
@@ -115,11 +118,8 @@ for event in client.stream_task_events(job_id):
 
 ## Examples
 
-See the `examples/` directory for complete examples:
-
-- `gradio_demo.py`: Gradio integration demo
-- `pytorch_inference.py`: PyTorch model inference
-- `batch_processing.py`: Batch processing example
+A Gradio integration example is available at
+[`examples/gradio_demo.py`](../examples/gradio_demo.py).
 
 ## API Reference
 
@@ -141,11 +141,18 @@ client = ZeroTGPUClient(gateway_url: str, token: Optional[str] = None)
 
 **Methods:**
 - `submit_task(...)`: Submit a task to the scheduler
-- `get_task_status(job_id)`: Get task status
+- `get_task_status(job_id)` / `query_status(job_id)`: Get task status
 - `get_task_events(job_id)`: Get task event history
-- `stream_task_events(job_id)`: Stream task events (SSE)
+- `get_task_result(job_id)`: Get the stored task result
+- `wait_for_completion(job_id, ...)`: Poll until the task reaches a terminal state
+- `stream_task_events(job_id)` / `stream_events(job_id)`: Stream task events (SSE)
+- `cancel_task(job_id)`: Reserved; currently raises `NotImplementedError`
 - `get_admission_state()`: Get current admission control state
-- `get_cluster_status()`: Get cluster status
+- `upsert_space(...)`, `deploy_space(space_id)`, `get_space_status(space_id)`,
+  `get_space_audit(...)`: Space lifecycle helpers
+- `get_cluster_status()`: Currently returns the gateway `/status` liveness payload;
+  detailed cluster status is available through the scheduler's gRPC
+  `GetClusterStatus` RPC
 
 ## Development
 
@@ -178,29 +185,16 @@ ZeroTGPU uses the ADAPT (Adaptive Dual-Axis Priority Tensor) scheduling algorith
 - **VFT Fairness**: Virtual Finish Time constraints for bounded waiting
 - **Tensor Score**: Multiplicative priority function (Efficiency × Fairness × Urgency)
 - **Dynamic α**: Load-aware weight adjustment
-- **Soft Preemption**: Three-level checkpoint mechanism
+- **Soft Preemption**: Three-level checkpoint mechanism (design goal; not wired into the execution path)
 
 ## Compatibility
 
-ZeroTGPU is designed to be compatible with HuggingFace Spaces:
-
-```python
-# HuggingFace Spaces code
-from spaces import GPU
-
-@GPU(duration=30)
-def my_function():
-    pass
-```
-
-```python
-# ZeroTGPU code (drop-in replacement)
-from zerotgpu import spaces
-
-@spaces.GPU(duration=30)
-def my_function():
-    pass
-```
+This SDK is **not** a drop-in replacement for the official Hugging Face `spaces`
+package. It only mirrors the `@spaces.GPU(duration=..., size=...)` syntax shape
+(compatibility level L0); it does not implement the official Device API client,
+CUDA emulation, fork-worker execution or tensor offload. Production Space
+workloads must import the pinned official `spaces` package and follow
+[HF_ZEROGPU_COMPAT_SPEC.md](../docs/HF_ZEROGPU_COMPAT_SPEC.md).
 
 ## License
 
@@ -212,6 +206,5 @@ Contributions are welcome! Please see CONTRIBUTING.md for guidelines.
 
 ## Support
 
-- Documentation: https://docs.zerotgpu.dev
-- Issues: https://github.com/zerotgpu/zerotgpu/issues
-- Discord: https://discord.gg/zerotgpu
+Open an issue in this repository; no hosted documentation or chat service is
+configured.

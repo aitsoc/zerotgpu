@@ -70,6 +70,10 @@ crates/
 docs/
   ALGORITHM.md
   ARCHITECTURE_v4_FINAL.md
+  HF_ZEROGPU_COMPAT_SPEC.md   compatibility target, gap analysis, acceptance gates
+worker-runtime/     Python worker, model adapters, worker tests
+python-sdk/         experimental SDK (not a drop-in for official `spaces`)
+spaces-0.52.0.dev5/ pinned `spaces` snapshot used as compatibility evidence
 ```
 
 ## Core Components
@@ -85,6 +89,9 @@ The gateway is the public HTTP entry point. It is responsible for:
 - task status lookups
 - task event history queries
 - SSE-based task event streaming
+- a prototype Device API façade with signed placement identities, hashed allow
+  tokens and SSE queue tickets for device scheduling
+- Space lifecycle endpoints (deploy/stop/audit)
 - Prometheus-style metrics
 
 Default bind address:
@@ -102,6 +109,9 @@ Its responsibilities include:
 - degraded and fallback dispatch tracking
 - task event persistence and streaming
 - node registration and cluster summaries
+- Space placement and device grant lifecycle (reserve, allow, release, revoke)
+- quota ledger entries and MIG slot reservation bound to real device UUIDs
+- persisted device schedule tickets for SSE queue recovery
 - tikv-backed distributed state
 - tikv-based leader election
 
@@ -116,13 +126,15 @@ The node agent represents one GPU node. It receives `ExecuteTask` requests, trac
 
 Its responsibilities include:
 
-- gRPC execution service
-- periodic heartbeat reporting
+- gRPC execution service, including Space start/stop and grant authorization
+- periodic heartbeat reporting with real MIG inventory
 - UDS-based worker dispatch
 - worker subprocess supervision
 - auto-restart of worker processes
 - checkpoint generation
 - AoT artifact materialization
+- grant-bound GPU access via Linux cgroup v2 and CDI device injection, with an
+  eBPF deny policy that fails closed when it cannot attach
 - node-local metrics
 
 Default interfaces:
@@ -353,17 +365,43 @@ Example response shape:
 }
 ```
 
-#### `GET /tasks/:job_id`
+#### `GET /tasks/{job_id}`
 
 Returns the current task lifecycle state and dispatch metadata.
 
-#### `GET /tasks/:job_id/events`
+#### `GET /tasks/{job_id}/events`
 
 Returns historical task events as JSON.
 
-#### `GET /tasks/:job_id/events/stream`
+#### `GET /tasks/{job_id}/events/stream`
 
 Returns task events as Server-Sent Events.
+
+#### `GET /tasks/{job_id}/result` / `GET /results/{job_id}`
+
+Returns the stored task result payload.
+
+### Device API and Space lifecycle (prototype surface)
+
+The gateway also exposes a ZeroGPU-shaped device API and Space control routes:
+
+- `POST /device/{identity}/startup-report` — mark a Space runtime ready
+- `POST /device/{identity}/schedule` — grant a GPU lease or return an SSE queue ticket
+- `POST /device/{identity}/allow` — bind a lease to a worker PID
+- `POST /device/{identity}/release` — release a lease
+- `GET /queue-size` — current queue depth
+- `POST /spaces/{space_id}/deploy` / `POST /spaces/{space_id}/stop` — Space lifecycle
+- `GET /spaces/{space_id}/audit` — Space audit events
+
+The `{identity}` segment is a signed JWT bound to the Space id, revision and
+placement epoch; the gateway and scheduler share the signing secret.
+
+These endpoints follow the wire shape described in
+[HF_ZEROGPU_COMPAT_SPEC.md](docs/HF_ZEROGPU_COMPAT_SPEC.md), but the conformance
+harness has not been run. The implementation remains at **L0** and must not be
+advertised as an HF ZeroGPU-compatible runtime. In the target platform the
+public Hub façade is owned by Plombir and ZeroTGPU provides this private Device
+API to the Space sidecar.
 
 ## gRPC API
 
@@ -382,12 +420,22 @@ RPCs:
 - `GetTaskEvents`
 - `StreamTaskEvents`
 - `GetClusterStatus`
+- `GetSpacePlacement`, `ClaimSpacePlacement`, `TransitionSpacePlacement`
+- `ScheduleDeviceGrant`, `EnqueueDeviceScheduleTicket`, `GetDeviceScheduleTicket`
+- `GetDeviceGrant`, `AllowDeviceGrant`, `ReleaseDeviceGrant`, `RevokeDeviceGrant`
+- `ListDeviceGrants`
 
 ### `NodeExecution`
 
 RPCs:
 
 - `ExecuteTask`
+- `StartSpace`, `StopSpace`
+- `AuthorizeDeviceGrant`, `RevokeDeviceGrant`
+
+A separate internal Raft service exposes `AppendEntries`, `InstallSnapshot` and
+`Vote` for scheduler coordination. Non-loopback gRPC connections require mTLS;
+see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Configuration
 
@@ -399,15 +447,34 @@ Important defaults:
 - `GatewayConfig.scheduler_endpoint = http://127.0.0.1:50051`
 - `SchedulerConfig.grpc_bind_addr = 127.0.0.1:50051`
 - `SchedulerConfig.metrics_bind_addr = 127.0.0.1:9090`
-- `SchedulerConfig.state_backend = InMemory`
-- `SchedulerConfig.tikv_endpoints = ["http://127.0.0.1:2379"]`
+- `SchedulerConfig.state_backend = TiKV` (the gateway defaults to `InMemory`)
+- `SchedulerConfig.tikv_pd_endpoints = ["127.0.0.1:2379"]`
 - `NodeAgentConfig.execution_bind_addr = 127.0.0.1:50052`
 - `NodeAgentConfig.execution_endpoint = http://127.0.0.1:50052`
 - `NodeAgentConfig.metrics_bind_addr = 127.0.0.1:9091`
+- `ZEROTGPU_DEVICE_API_MAX_DURATION_SECS = 120`
+
+Device API and transport security are configured through environment variables:
+
+- `ZEROTGPU_DEVICE_API_SIGNING_SECRET` — shared by the gateway and scheduler for
+  persisted device queue tickets; must be set for Device API deployments
+- `ZEROTGPU_DEVICE_API_BASE_URL` — base URL used to build signed Device API
+  URLs; must be HTTPS or a loopback HTTP endpoint
+- `ZEROTGPU_GRPC_MTLS_ENABLED`, `ZEROTGPU_GRPC_CA_CERT_PATH`,
+  `ZEROTGPU_GRPC_IDENTITY_CERT_PATH`, `ZEROTGPU_GRPC_IDENTITY_KEY_PATH`,
+  `ZEROTGPU_GRPC_SCHEDULER_SERVER_NAME`, `ZEROTGPU_GRPC_NODE_AGENT_SERVER_NAME`,
+  `ZEROTGPU_GRPC_ALLOWED_PEER_CERT_SHA256`
+
+Plaintext gRPC is restricted to loopback development endpoints. Non-loopback
+connections require mTLS with a trusted CA, a client certificate/key and an
+explicit SHA-256 leaf-certificate allowlist. ZeroGPU device access additionally
+requires a privileged Linux node with cgroup v2, NVIDIA CDI specs and Clang to
+build the cgroup-device eBPF program; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Quick Start
 
-This repository is currently easiest to run in local development mode with the default in-memory scheduler backend.
+The scheduler defaults to the TiKV state backend, so start TiKV first or supply
+a full JSON config selecting `in-memory` via `ZEROTGPU_SCHEDULER_CONFIG`.
 
 ### 1. Build And Test
 
@@ -502,9 +569,12 @@ For a multi-node setup, each node agent should use a distinct:
 For tikv mode, the scheduler should be configured with:
 
 - `state_backend = tikv`
-- `tikv_endpoints`
-- `tikv_prefix`
+- `tikv_pd_endpoints`
 - `scheduler_id`
+
+Non-loopback deployments also need the workload TLS secrets described in
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), and the gateway and scheduler must use
+the same `ZEROTGPU_DEVICE_API_SIGNING_SECRET`.
 
 ## Example Local Topologies
 
@@ -629,7 +699,7 @@ Example success response:
 }
 ```
 
-### `GET /tasks/:job_id`
+### `GET /tasks/{job_id}`
 
 Example:
 
@@ -650,7 +720,7 @@ Example response:
 }
 ```
 
-### `GET /tasks/:job_id/events`
+### `GET /tasks/{job_id}/events`
 
 Example:
 
@@ -681,7 +751,7 @@ Example response:
 }
 ```
 
-### `GET /tasks/:job_id/events/stream`
+### `GET /tasks/{job_id}/events/stream`
 
 Example:
 
@@ -749,7 +819,7 @@ Key request/response roles:
 2. Start one or more node agents.
 3. Start the gateway.
 4. Submit a task through `/predict`.
-5. Poll `/tasks/:job_id` or stream `/tasks/:job_id/events/stream`.
+5. Poll `/tasks/{job_id}` or stream `/tasks/{job_id}/events/stream`.
 6. Inspect `/metrics` on all three layers if behavior is unexpected.
 
 ## Current Implementation Status
@@ -764,15 +834,20 @@ Implemented:
 - UDS worker execution
 - checkpoint and AoT artifact materialization
 - metrics at all three service layers
+- Space placement and device grant lifecycle, including quota ledger and SSE queue tickets
+- grant-bound GPU access via CDI and a fail-closed cgroup v2/eBPF policy on Linux
+- gRPC mTLS with explicit peer certificate allowlists
 - workspace-wide tests
 
 Partially implemented:
 
+- Device API endpoints follow the target wire shape but have not passed the conformance harness (L0)
 - CUDA and NVML integration through boundary wrappers rather than full native runtime bindings
 - execution runtime suitable for prototyping, not full GPU production orchestration
 
 Not yet complete:
 
+- the L1/L2/L3 compatibility gates in [HF_ZEROGPU_COMPAT_SPEC.md](docs/HF_ZEROGPU_COMPAT_SPEC.md)
 - real CUDA FFI and production NVML integration
 - full MIG provisioning/orchestration
 - multi-tier remote cache hierarchy
@@ -783,8 +858,9 @@ Not yet complete:
 
 The repository includes both code and design documentation:
 
-- [ARCHITECTURE_v4_FINAL.md](docs/ARCHITECTURE_v4_FINAL.md)
+- [ARCHITECTURE_v4_FINAL.md](docs/ARCHITECTURE_v4_FINAL.md) (historical proposal)
 - [ALGORITHM.md](docs/ALGORITHM.md)
+- [HF_ZEROGPU_COMPAT_SPEC.md](docs/HF_ZEROGPU_COMPAT_SPEC.md) for the normative compatibility target
 - [REDME.md](REDME.md) for an additional narrative overview
 - [docs/API.md](docs/API.md) for HTTP and gRPC details
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for startup order and deployment notes

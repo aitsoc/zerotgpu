@@ -2,9 +2,11 @@
 
 This document describes the public HTTP and internal gRPC surfaces currently implemented in the ZeroTGPU workspace.
 
-These are ZeroTGPU prototype APIs, not the Hugging Face ZeroGPU Device API or
-the public Space lifecycle API. The required ZeroGPU routes and target
-contracts are specified in
+The gateway exposes both the prototype `/predict` task API and a ZeroGPU-shaped
+Device API plus Space lifecycle routes. The device routes follow the wire shape
+required by the Hugging Face `spaces` client, but they are bound to signed
+ZeroTGPU placement identities and have not passed the conformance harness. The
+target contracts and the compatibility levels are specified in
 [HF_ZEROGPU_COMPAT_SPEC.md](HF_ZEROGPU_COMPAT_SPEC.md); the current implementation
 remains L0 and must not be advertised as HF ZeroGPU-compatible. In the target
 platform, Plombir owns public Hub authentication/authorization and ZeroTGPU
@@ -40,6 +42,8 @@ Example response:
 
 ```json
 {
+  "queue_depth": 0,
+  "cluster_load": 0.2,
   "backpressure_level": "normal",
   "admission_reason": "normal",
   "free_admission": "allow",
@@ -47,7 +51,8 @@ Example response:
   "enterprise_admission": "allow",
   "normal_dispatches": 0,
   "degraded_dispatches": 0,
-  "fallback_dispatches": 0
+  "fallback_dispatches": 0,
+  "xlarge_p95_wait_secs": 0.0
 }
 ```
 
@@ -79,7 +84,10 @@ Request body:
   "space_id": "space-a",
   "tier": "pro",
   "gpu_size": "large",
-  "duration_hint_secs": 5.0
+  "duration_hint_secs": 5.0,
+  "image_ref": "registry.example/demo:latest",
+  "env_vars": {},
+  "secrets": {}
 }
 ```
 
@@ -95,6 +103,12 @@ Request fields:
   - one of `large`, `xlarge`
 - `duration_hint_secs`
   - scheduling hint used by the algorithmic policy
+- `image_ref`
+  - optional container image for the task
+- `env_vars`
+  - optional environment variables passed to the worker
+- `secrets`
+  - optional secret references passed to the worker
 
 Headers that influence behavior:
 
@@ -150,7 +164,7 @@ Common status codes:
 - `408 REQUEST TIMEOUT`
   - deadline exceeded on submission path
 
-### `GET /tasks/:job_id`
+### `GET /tasks/{job_id}`
 
 Purpose:
 
@@ -183,7 +197,7 @@ Dispatch mode values currently observed:
 - `degraded_fallback`
 - `fallback`
 
-### `GET /tasks/:job_id/events`
+### `GET /tasks/{job_id}/events`
 
 Purpose:
 
@@ -226,7 +240,7 @@ Representative event kinds:
 - `completed`
 - `dispatch_error`
 
-### `GET /tasks/:job_id/events/stream`
+### `GET /tasks/{job_id}/events/stream`
 
 Purpose:
 
@@ -239,9 +253,59 @@ event: worker_log
 data: {"job_id":"job-123","seq":4,"message":"worker=0 slice=3g.71gb:0 ...","emitted_at_secs":1710000000.2}
 ```
 
+### Device API and Space routes
+
+The `{identity}` path segment is a signed JWT issued by the gateway and bound
+to a Space id, revision and placement epoch. The gateway and scheduler share
+the signing secret (`ZEROTGPU_DEVICE_API_SIGNING_SECRET`).
+
+Routes:
+
+- `POST /device/{identity}/startup-report`
+  - mark a Space runtime ready to accept device grants
+- `POST /device/{identity}/schedule`
+  - immediately grant a GPU lease or return an SSE queue stream
+- `POST /device/{identity}/allow`
+  - bind a grant to the requesting worker PID
+- `POST /device/{identity}/release`
+  - release a grant; repeated releases are idempotent
+- `GET /queue-size`
+  - current queue depth as a JSON number
+- `GET|PUT /spaces/{space_id}`
+  - read or upsert a Space record
+- `POST /spaces/{space_id}/deploy`
+  - start the Space container on a selected node
+- `POST /spaces/{space_id}/stop`
+  - drain grants and stop the Space container
+- `GET /spaces/{space_id}/audit`
+  - query Space audit events
+- `GET /tasks/{job_id}/result` and `GET /results/{job_id}`
+  - read the stored task result payload
+
+Immediate grants use camelCase fields:
+
+```json
+{
+  "idle": true,
+  "nvidiaIndex": 0,
+  "nvidiaUUID": "MIG-...",
+  "allowToken": "zt_lease_..."
+}
+```
+
+Responses may carry `x-approve-result`, `x-queuing-reason` and
+`x-authenticated` headers as defined in
+[HF_ZEROGPU_COMPAT_SPEC.md](HF_ZEROGPU_COMPAT_SPEC.md). Queued responses use
+`Content-Type: text/event-stream`; quota errors use `application/json`.
+
 ## gRPC API
 
-The control-plane contracts are defined in [crates/proto-definitions/proto/scheduler.proto](/Users/offsec/Desktop/ZeroTGPU/crates/proto-definitions/proto/scheduler.proto).
+The control-plane contracts are defined in
+[crates/proto-definitions/proto/scheduler.proto](../crates/proto-definitions/proto/scheduler.proto).
+Non-loopback gRPC connections require mTLS: set
+`ZEROTGPU_GRPC_MTLS_ENABLED=true` with the CA and identity paths, and configure
+`ZEROTGPU_GRPC_ALLOWED_PEER_CERT_SHA256` as an explicit leaf-certificate
+allowlist. See [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ### Service: `SchedulerControl`
 
@@ -260,6 +324,17 @@ RPCs:
 - `GetTaskEvents(GetTaskStatusRequest) -> TaskEventsResponse`
 - `StreamTaskEvents(GetTaskStatusRequest) -> stream TaskEvent`
 - `GetClusterStatus(GetClusterStatusRequest) -> ClusterStatusResponse`
+- `GetSpacePlacement(GetSpacePlacementRequest) -> SpacePlacementResponse`
+- `ClaimSpacePlacement(ClaimSpacePlacementRequest) -> SpacePlacementResponse`
+- `TransitionSpacePlacement(TransitionSpacePlacementRequest) -> SpacePlacementResponse`
+- `ScheduleDeviceGrant(ScheduleDeviceGrantRequest) -> ScheduleDeviceGrantResponse`
+- `EnqueueDeviceScheduleTicket(EnqueueDeviceScheduleTicketRequest) -> DeviceScheduleTicketResponse`
+- `GetDeviceScheduleTicket(GetDeviceScheduleTicketRequest) -> DeviceScheduleTicketResponse`
+- `GetDeviceGrant(GetDeviceGrantRequest) -> DeviceGrantResponse`
+- `ReleaseDeviceGrant(ReleaseDeviceGrantRequest) -> ReleaseDeviceGrantResponse`
+- `AllowDeviceGrant(AllowDeviceGrantRequest) -> AllowDeviceGrantResponse`
+- `RevokeDeviceGrant(RevokeDeviceGrantRequest) -> RevokeDeviceGrantResponse`
+- `ListDeviceGrants(ListDeviceGrantsRequest) -> ListDeviceGrantsResponse`
 
 Important messages:
 
@@ -283,6 +358,18 @@ Default endpoint:
 RPCs:
 
 - `ExecuteTask(ExecuteTaskRequest) -> ExecuteTaskResponse`
+- `StartSpace(StartSpaceRequest) -> StartSpaceResponse`
+- `StopSpace(StopSpaceRequest) -> StopSpaceResponse`
+- `AuthorizeDeviceGrant(AllowDeviceGrantRequest) -> AllowDeviceGrantResponse`
+- `RevokeDeviceGrant(RevokeDeviceGrantRequest) -> RevokeDeviceGrantResponse`
+
+### Service: `RaftService`
+
+Internal scheduler-coordination RPCs:
+
+- `AppendEntries(RaftRequest) -> RaftResponse`
+- `InstallSnapshot(RaftRequest) -> RaftResponse`
+- `Vote(RaftRequest) -> RaftResponse`
 
 `ExecuteTask` is invoked by the scheduler against the selected node agent. The node agent then:
 

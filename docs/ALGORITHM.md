@@ -112,7 +112,7 @@ Multiplicative properties:
   - Equivalent to "all constraints must be satisfied simultaneously", rather than "high scores can compensate low scores"
 
 Finite lower bound guarantee (prevents complete starvation):
-  - F minimum value = 0.1 × 0.05 × 0.05 = 0.00025 (non-zero)
+  - For the Free tier (`base_weight = 1.0`), F minimum value = (1/3) × 0.05 × 0.05 ≈ 0.000833, with an overall floor of 1e-4
   - U base term = 0.05 (always non-zero)
   → Any task's Score > 0, even extreme unfairness won't cause infinite waiting
 ```
@@ -169,7 +169,7 @@ E(j) = Confidence-weighted 2D-Gittins
      All terms divided by Robust_denominator(overrun_rate_j, λ=0.5)
 
 F(j) = tier_weight(j) / 3.0
-     × quota_remaining(j).max(0.1)
+     × quota_remaining(j).clamp(0.05, 1.0)
      × vft_soft_gate(vft_j, global_vt, p95_hint)
 
      vft_soft_gate = 1 / (1 + vft_normalized)
@@ -177,10 +177,10 @@ F(j) = tier_weight(j) / 3.0
 
 U(j) = base(0.05) + dynamic_alpha(system_load) × raw_urgency(j)
 
-     raw_urgency(j):
-       slo_remaining > 0.35  → 1 - slo_remaining          (gentle slope)
-       slo_remaining ∈[0.15, 0.35] → 0.65 + (0.35-slo) × 2  (acceleration)
-       slo_remaining < 0.15  → 0.95 + (0.15-slo) × 0.3    (crisis)
+     raw_urgency(j), clamped to [0, 1]:
+       slo_remaining >= 0.35  → 1 - slo_remaining            (gentle slope)
+       slo_remaining ∈[0.15, 0.35) → 0.65 + (0.35-slo)       (acceleration)
+       slo_remaining < 0.15  → 0.85 + (0.15-slo)             (crisis)
 
 Score(j) = E(j) × F(j) × U(j)
 
@@ -219,7 +219,7 @@ For any task j, its Score(j) ≥ E_min × F_min × U_min > 0
 
 Where:
 - E_min > 0 (LAS > 0 when attained_2d is finite)
-- F_min = (1/3) × 0.1 × 0.05 = 0.00167 (finite lower bound)
+- F_min = (1/3) × 0.05 × 0.05 ≈ 0.000833 (finite lower bound; overall floor 1e-4)
 - U_min = 0.05 (base term guarantee)
 
 Therefore any task will eventually be scheduled (finite waiting time).

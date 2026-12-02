@@ -12,16 +12,16 @@
 | GPU Management | GPU Metric Collection | `nvml-wrapper` | Safe Rust wrapper, avoids unsafe FFI direct calls |
 | GPU Management | MIG Enumeration | `nvml-wrapper` + `nvidia-smi` parsing hybrid | nvml-wrapper MIG API coverage incomplete, hybrid completion |
 | GPU Management | CUDA IPC | `cudarc` / raw bindgen | Zero-copy result return, cross-process GPU memory sharing |
-| HTTP Framework | Ingress Service | `axum 0.7` | Tokio native, Tower middleware ecosystem, type-safe routing |
+| HTTP Framework | Ingress Service | `axum 0.8` | Tokio native, Tower middleware ecosystem, type-safe routing |
 | HTTP Framework | Middleware | `tower` + `tower-http` | Unified abstraction for timeout/rate-limiting/tracing, shared stack with tonic |
-| gRPC | Control Plane Communication | `tonic 0.12` + `prost 0.13` | Same Tokio runtime as axum, streaming native support |
+| gRPC | Control Plane Communication | `tonic 0.14` + `prost 0.14` | Same Tokio runtime as axum, streaming native support |
 | Concurrent Storage | Node State Map | `dashmap 6` | Lockless sharded HashMap, high concurrency read/write without contention |
 | Concurrent Storage | Scheduling Queue | `tokio::sync::Mutex<BinaryHeap>` | Single-writer multi-reader for scheduling loop, Mutex sufficient, no need for lockless heap |
 | GPU Slot Pool | Slot Allocation | `async_channel` bounded | Natural backpressure: recv() automatically waits when no slots, no busy-waiting |
 | Lease Timeout | Worker Lease | `tokio::spawn` + `tokio::time::sleep` | Lightweight, no additional scheduler needed, zero-overhead integration with Tokio runtime |
-| Distributed Coordination | State Persistence | `tikv-client 0.14` | Strong consistency, watch semantics, leader election native support |
-| Observability | Metrics | `prometheus 0.13` | Industry standard, complete Grafana ecosystem |
-| Observability | Tracing | `tracing` + `opentelemetry` | Unified structured logging and distributed tracing |
+| Distributed Coordination | State Persistence | `tikv-client 0.4.0` | Strong consistency and watch semantics; leader election is implemented with `d-engine` + `openraft` |
+| Observability | Metrics | `prometheus 0.14` | Industry standard, complete Grafana ecosystem |
+| Observability | Tracing | `tracing` + `tracing-subscriber` | Unified structured logging with env-filter and JSON output |
 | Serialization | Data Format | `serde` + `serde_json` + `prost` | JSON for config/HTTP, protobuf for gRPC hot path |
 | Error Handling | Error Types | `anyhow` + `thiserror` | anyhow for application layer, thiserror for library layer |
 | Async Runtime | Runtime | `tokio 1.x` multi-thread | Foundation of entire ecosystem, no alternative |
@@ -116,7 +116,7 @@ impl NvmlHandle {
 ### B.2 GPU Inventory: NVML + Read-Only nvidia-smi
 
 The node agent uses NVML to enumerate physical GPUs and sample hardware
-telemetry. Since `nvml-wrapper` 0.10 does not expose the complete MIG UUID
+telemetry. Since `nvml-wrapper` 0.13 does not expose the complete MIG UUID
 inventory API used by this implementation, it queries MIG mode per physical
 GPU with `nvidia-smi` and parses `nvidia-smi -L` for the driver-reported MIG
 profile, parent GPU index, MIG device index, and UUID. When MIG is disabled,
@@ -187,7 +187,7 @@ axum is maintained by the Tokio team and shares the same asynchronous runtime an
 
 | Framework | Runtime | Tower Compatible | Type-Safe Routing | Coexist with tonic |
 |------|--------|------------|--------------|---------------|
-| axum 0.7 | Tokio native | ✓ Full | ✓ Compile-time | ✓ Same runtime |
+| axum 0.8 | Tokio native | ✓ Full | ✓ Compile-time | ✓ Same runtime |
 | actix-web 4 | Own runtime | ✗ | ✓ | ✗ Needs bridge |
 | warp | Tokio | Partial | ✓ | Yes, but clumsy |
 | rocket 0.5 | Tokio | ✗ | ✓ | ✗ |
@@ -197,9 +197,9 @@ axum is maintained by the Tokio team and shares the same asynchronous runtime an
 ```rust
 // axum routing: path parameter types determined at compile time, no runtime panic
 Router::new()
-    .route("/tasks/:job_id",          get(task_status))   // Path<String>
-    .route("/tasks/:job_id/events",   get(task_events))
-    .route("/tasks/:job_id/events/stream", get(task_events_stream))
+    .route("/tasks/{job_id}",          get(task_status))   // Path<String>
+    .route("/tasks/{job_id}/events",   get(task_events))
+    .route("/tasks/{job_id}/events/stream", get(task_events_stream))
     .route("/predict",                post(predict))
     .route("/metrics",                get(metrics))
     .route("/admission",              get(admission_status))
@@ -322,11 +322,13 @@ sharded locks make no sense for heap structures (heap's pop operation needs acce
 
 ---
 
-## Part E: GPU Slot Pool — async_channel bounded
+## Part E: Worker Pool — async_channel bounded
 
 ### E.1 Design Goals
 
-GPU MIG slices are limited resources (H200 has at most 7), tasks must wait for free slices.
+GPU MIG slices are limited resources (RTX PRO 6000 Blackwell Server Edition
+provides 2g.48gb and 4g.96gb profiles, plus an exclusive full GPU when MIG is
+disabled), tasks must wait for free slices.
 Need a mechanism:
 - Allocate immediately when slices are available
 - Tasks automatically wait when no slices (no busy-waiting, no polling)
@@ -336,37 +338,40 @@ Need a mechanism:
 ### E.2 Natural Fit of async_channel bounded
 
 ```rust
-// node-agent/src/worker_pool.rs (improved version)
+// node-agent/src/worker_pool.rs (implemented shape)
 
-use async_channel::{bounded, Sender, Receiver};
+use async_channel::{bounded, Receiver, Sender};
+use std::collections::HashMap;
 
-pub struct SlotPool {
-    // Each MigSlot represents an available GPU slice
-    // bounded(7) = H200's 7 MIG slices
-    tx: Sender<MigSlot>,
-    rx: Receiver<MigSlot>,
+pub struct WorkerPool {
+    tx: Sender<SlotToken>,
+    rx: Receiver<SlotToken>,
+    meta: HashMap<String, Worker>,
+    drained_slices: std::collections::HashSet<String>,
 }
 
-impl SlotPool {
-    pub fn new(slots: Vec<MigSlot>) -> Self {
-        let (tx, rx) = bounded(slots.len());
-        for slot in slots {
-            tx.try_send(slot).expect("channel not full at init");
-        }
-        Self { tx, rx }
+impl WorkerPool {
+    pub fn from_mig_devices(uds_root: &str, devices: Vec<MigSlotInfo>) -> Result<Self, String> {
+        // Inventory is derived exclusively from driver-reported MIG devices;
+        // only allow-listed RTX PRO 6000 hardware is accepted.
+        // ...
     }
 
-    // Acquire slice: automatically .await when no slices, no busy-waiting
-    pub async fn acquire(&self) -> MigSlot {
+    // Acquire a slot: automatically .await when no slices are free
+    pub async fn acquire(&self) -> SlotToken {
         self.rx.recv().await.expect("slot pool closed")
     }
 
-    // Release slice: automatically wake waiting tasks
-    pub fn release(&self, slot: MigSlot) {
-        self.tx.try_send(slot).expect("slot pool overflow");
+    // Release a slot: automatically wakes waiting tasks
+    pub fn release(&self, token: SlotToken) {
+        self.tx.try_send(token).expect("slot pool overflow");
     }
 }
 ```
+
+`SlotToken` carries the worker id, `slice_id`, GPU size and UDS socket path;
+`Worker` adds the MIG profile, CDI device, CUDA visibility and parent GPU index.
+Slices marked for draining are excluded from acquisition.
 
 **Why not use other solutions:**
 
@@ -386,7 +391,7 @@ the first request to get a slice executes immediately, others continue waiting.
 
 ```text
 Scheduling Request A ──┐
-Scheduling Request B ──┤── async_channel::recv() ──→ Compete for MigSlot
+Scheduling Request B ──┤── async_channel::recv() ──→ Compete for SlotToken
 Scheduling Request C ──┘
               ↑
          Only one can acquire immediately, others .await suspend
@@ -420,10 +425,10 @@ execution path, and the global TiKV lease still lacks TTL/crash reconciliation.
 // node-agent/src/service.rs (lease timeout implementation)
 
 pub async fn execute_with_lease(
-    slot: MigSlot,
+    slot: SlotToken,
     job_id: String,
     timeout_secs: u64,
-    pool: Arc<SlotPool>,
+    pool: Arc<WorkerPool>,
     scheduler_endpoint: Arc<String>,
 ) {
     // Start timeout guard: independent task, doesn't block execution path
@@ -487,70 +492,58 @@ Lease timeout guard (tokio::spawn + sleep)
 ## Part G: Complete Dependency List (with Version Locking Rationale)
 
 ```toml
-# workspace Cargo.toml — Complete version
+# workspace Cargo.toml — current locked versions
+# edition = "2024", rust-version = "1.95"
 
 [workspace.dependencies]
 
 # ── Async Runtime ──────────────────────────────────────────────────────────────
-tokio = { version = "1", features = [
-    "rt-multi-thread",  # Multi-thread scheduler (production required)
-    "macros",           # #[tokio::main], #[tokio::test]
-    "sync",             # Mutex, RwLock, watch, broadcast, oneshot
-    "time",             # sleep, interval, timeout
-    "net",              # TcpListener, UnixListener (UDS)
-    "process",          # Command (nvidia-smi, worker subprocess)
-    "fs",               # Async file IO (AoT cache)
-    "signal",           # SIGTERM handling (soft preemption Level-2)
-] }
+tokio = { version = "1", features = ["fs", "macros", "process", "rt-multi-thread", "sync", "time", "net", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures = "0.3"
+async-trait = "0.1"     # async fn in trait (SchedulerStateStore)
+async-channel = "2"     # MPMC bounded channel, worker slot pool
 
 # ── HTTP / gRPC ──────────────────────────────────────────────────────────────
-axum = { version = "0.7", features = [
-    "http2",            # HTTP/2 support (long connections, multiplexing)
-    "ws",               # WebSocket (log streaming)
-    "macros",           # #[debug_handler] debug macro
-] }
-tonic = { version = "0.12", features = [
-    "transport",        # Built-in HTTP/2 transport layer
-    "tls",              # Production environment mTLS (enabled in P2 phase)
-] }
-prost = "0.13"          # protobuf serialization, tonic dependency
-tower = { version = "0.5", features = [
-    "timeout",          # TimeoutLayer
-    "limit",            # ConcurrencyLimitLayer
-    "util",             # ServiceExt
-] }
-tower-http = { version = "0.6", features = [
-    "trace",            # TraceLayer (request tracing)
-    "timeout",          # Request timeout
-    "limit",            # Request body size limit
-    "cors",             # CORS (if browser direct connection needed)
-] }
+axum = { version = "0.8", features = ["http2", "ws"] }
+tonic = { version = "0.14", features = ["transport", "tls-ring"] }
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+prost = "0.14"
+prost-types = "0.14.6"
+tower = { version = "0.5", features = ["limit", "timeout", "util"] }
+tower-http = { version = "0.7.1", features = ["trace"] }
 
 # ── Concurrent Data Structures ──────────────────────────────────────────────────────────────
-dashmap = "6"           # Sharded lockless HashMap, node status/task status storage
-async-channel = "2"     # MPMC bounded channel, GPU slot pool
+dashmap = "6"           # Sharded lockless HashMap, node/task/space state
 
 # ── Distributed Coordination ────────────────────────────────────────────────────────────────
-tikv-client = "0.14"    # tikv v3 client, state persistence + leader election
+tikv-client = "0.4.0"   # state persistence; leader election uses d-engine + openraft
+chitchat = "0.14"
+d-engine = { version = "0.2", features = ["client"] }
+d-engine-core = "0.2"
+openraft = { version = "0.10", features = ["serde"] }
+openraft-legacy = { version = "0.10", features = ["serde"] }
 
 # ── GPU Management ──────────────────────────────────────────────────────────────────
-nvml-wrapper = { version = "0.10", optional = true }
-# optional = true: can be disabled in CI environments without NVIDIA GPU
-# feature flag: cargo build --features gpu
+nvml-wrapper = "0.13"
+nix = { version = "0.32", features = ["signal", "process"] }
 
 # ── Statistical Computation (Gittins Prior Distribution) ──────────────────────────────────────────────
-statrs = "0.17"         # LogNormal, Weibull, Pareto CDF computation
+statrs = "0.19"         # LogNormal, Weibull, Pareto CDF computation
 
 # ── Observability ──────────────────────────────────────────────────────────────────
-prometheus = { version = "0.13", features = ["process"] }
-tracing = "0.1"
+prometheus = { version = "0.14", features = ["process"] }
+tracing = { version = "0.1", features = ["attributes"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-opentelemetry = { version = "0.27", features = ["trace"] }
-opentelemetry-otlp = "0.27"   # OTLP exporter (Jaeger/Tempo)
 
-# ── Serialization ────────────────────────────────────────────────────────────────────
+# ── Serialization / Security ────────────────────────────────────────────────────────────────────
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10.0"
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+hmac = "0.13"
+sha2 = "0.11"
 
 # ── Error Handling ──────────────────────────────────────────────────────────────────
 anyhow = "1"            # Application layer errors (main.rs, service.rs)
@@ -558,9 +551,7 @@ thiserror = "2"         # Library layer errors (QuotaError, NvmlError wrapper)
 
 # ── Utilities ──────────────────────────────────────────────────────────────────────
 uuid = { version = "1", features = ["v4", "serde"] }
-async-trait = "0.1"     # async fn in trait (SchedulerStateStore)
-regex = "1"             # nvidia-smi output parsing (MIG UUID extraction)
-sha2 = "0.10"           # AoT cache key computation (SHA256)
+regex = "1.13.2"        # nvidia-smi output parsing (MIG UUID extraction)
 ```
 
 ---
@@ -595,7 +586,7 @@ crate dependency graph:
   node-agent
     ├── tonic (gRPC server + client)
     ├── axum (/metrics HTTP endpoint)
-    ├── async-channel (SlotPool, P1 phase introduction)
+    ├── async-channel (WorkerPool / SlotToken)
     ├── tokio (spawn + sleep, lease timeout)
     ├── runtime-bridge (nvml, cuda)
     ├── proto-definitions
@@ -609,7 +600,7 @@ crate dependency graph:
   shared-utils
     ├── prometheus
     ├── tracing + tracing-subscriber
-    ├── opentelemetry + opentelemetry-otlp
+    ├── sha2 (certificate fingerprints, token hashing)
     └── serde (config structs)
 
   proto-definitions
@@ -623,8 +614,9 @@ crate dependency graph:
 ### ADR-005  Why Use async_channel Instead of tokio::sync::Semaphore
 
 `Semaphore` only manages "permit count", doesn't carry data.
-GPU slot pool needs to carry `MigSlot` objects (containing UUID, socket_path, etc.),
-`async_channel`'s `recv()` directly returns `MigSlot`, no need for additional Map lookup.
+The worker pool needs to carry `SlotToken` objects (containing slice id, GPU size
+and UDS socket path), so `async_channel`'s `recv()` directly returns the token
+along with the permit.
 
 `Semaphore` solution requires: `acquire()` to get permit + lookup corresponding slot from Map,
 TOCTOU problem exists between the two operations (slot may be modified by other paths).
@@ -642,15 +634,11 @@ because it can't find `libnvidia-ml.so`.
 
 ### ADR-007  Why Not Use Redis for Quota Storage
 
-Architecture document Part 2 mentions Redis is used for JWT quota snapshot reads (~0.2ms).
-But actual quota deduction and refund logic is completed in `global-scheduler` memory (`QuotaBuckets`),
-reasons:
-1. Quota operations require atomicity (check-and-decrement), Redis needs Lua scripts or transactions
-2. Scheduler is single leader (tikv election), memory quota state doesn't need cross-process synchronization
-3. Redis introduces additional network RTT (~0.5ms), while quota checking is on the scheduling hot path
-
-Redis is only used for API Gateway's fast pre-check (coarse-grained, allows minor misjudgments),
-precise quotas are executed in Scheduler memory. This is a "two-phase quota" design:
-- Gateway: Redis fast pre-check (~0.2ms, may have slight errors)
-- Scheduler: Memory precise deduction (~1μs, strongly consistent)
+There is no Redis dependency in this workspace. Quota reservation and settlement
+are implemented in `global-scheduler/src/quota.rs` and persisted through the
+state store (`state.rs`, TiKV by default), which keeps them restart-safe and
+auditable. The gateway performs only coarse-grained admission control from a
+cluster snapshot (`backpressure.rs` / `routes/mod.rs`); it does not keep a quota
+cache. Redis would add another network hop and a second source of truth without
+providing the atomic, replayable ledger that the device-grant flow requires.
 
