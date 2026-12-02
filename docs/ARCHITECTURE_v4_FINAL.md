@@ -153,7 +153,7 @@ Final_Priority(j, t) =
 │                                                                                │
 │  ┌─────────────────┐  ┌──────────────────────┐  ┌────────────────────────┐  │
 │  │ JWT Auth        │  │ Dual-Metric Backpress│  │ Routing                │  │
-│  │ tier识别        │  │ MIG_util × QueueDepth │  │ /predict /logs         │  │
+│  │ tier detection        │  │ MIG_util × QueueDepth │  │ /predict /logs         │  │
 │  │ quota snapshot  │  │ 0.88 → HTTP 429       │  │ /status /metrics       │  │
 │  │ (Redis ~0.2ms)  │  │ incl. queue_position  │  │ WebSocket log stream   │  │
 │  └─────────────────┘  └──────────────────────┘  └────────────────────────┘  │
@@ -183,7 +183,7 @@ Final_Priority(j, t) =
 │  │  · Distribution auto │  │  · virtual_finish_t   │  │  · EWMA overrun_r   │ │
 │  │    (KS test, 4 fam)  │  │  · global_virtual_clk │  │  · CUSUM detection  │ │
 │  │  · CUSUM detection   │  │  · fairness_slack     │  │  · LAS degradation  │ │
-│  │  · EWMA +突变重置   │  └──────────────────────┘  └─────────────────────┘ │
+│  │  · EWMA + mutation reset   │  └──────────────────────┘  └─────────────────────┘ │
 │  └──────────────────────┘                                                      │
 │                                                                                │
 │  ┌─────────────────────────────────────────────────────────────────────────┐  │
@@ -413,7 +413,7 @@ Reconfiguration Cost Control:
 Traffic Prediction (simple version, sufficient for practical use):
   · Maintain 24h × 7day MIG utilization matrix (168 time buckets)
   · Update current bucket's EWMA every 5 minutes
-  · Predict next bucket's demand 15 minutes ahead, trigger预先 reconfiguration
+  · Predict next bucket's demand 15 minutes ahead, trigger pre-reconfiguration
 ```
 
 ### 3.6 AoT Compiled Artifact Three-Level Cache
